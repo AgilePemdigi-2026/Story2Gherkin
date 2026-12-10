@@ -14,6 +14,63 @@ ENDPOINT = "/internal/scenarios/generate"
 PRIVATE_DETAIL = "private-upstream-token-and-stack-details"
 
 
+def generate_request_payload():
+    """Current generate contract shared by the Go backend and the AI service."""
+    return {
+        "user_story": "As a registered user, I want to log in so I can access my account.",
+        "gui_elements": ["Login button", "Password field"],
+        "free_scenario": "The user enters a password in the Password field and clicks the Login button.",
+    }
+
+
+def gherkin_output():
+    """Raw text a model is expected to return for generate_request_payload()."""
+    return (
+        "Feature: User login\n"
+        "\n"
+        "  @positive @gui-1 @gui-2\n"
+        "  Scenario: Valid credentials\n"
+        "    Given the user is on the login page\n"
+        "    When the user enters a valid password in the Password field\n"
+        "    And the user clicks the Login button\n"
+        "    Then the dashboard is shown\n"
+        "\n"
+        "  @negative @gui-2\n"
+        "  Scenario: Incorrect password\n"
+        "    Given the user is on the login page\n"
+        "    When the user enters a wrong password in the Password field\n"
+        "    Then an error message is shown\n"
+    )
+
+
+def generated_feature_payload():
+    """GeneratedFeature data matching gherkin_output()."""
+    return {
+        "feature_name": "User login",
+        "scenarios": [
+            {
+                "name": "Valid credentials", "kind": "positive", "gui_element_ids": [1, 2],
+                "given": ["the user is on the login page"],
+                "when": [
+                    "the user enters a valid password in the Password field",
+                    "the user clicks the Login button",
+                ],
+                "then": ["the dashboard is shown"],
+            },
+            {
+                "name": "Incorrect password", "kind": "negative", "gui_element_ids": [2],
+                "given": ["the user is on the login page"],
+                "when": ["the user enters a wrong password in the Password field"],
+                "then": ["an error message is shown"],
+            },
+        ],
+        "warnings": [],
+    }
+
+
+# Legacy fixtures below still describe the pre-text-mode contract
+# (acceptance_criteria/criterion_ids, JSON output). They are used only by
+# tests/api/test_api.py, tests/bdd and tests/conftest.py.
 def request_payload():
     return {
         "user_story": "As a registered user, I want to log in so I can access my account.",
