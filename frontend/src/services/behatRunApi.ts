@@ -45,7 +45,12 @@ async function send(path: string, init: RequestInit): Promise<unknown> {
   if (response.status === 401) throw new Error('Your session has expired. Please log in again.')
   if (response.status === 403) throw new Error('Only System Analysts may run end-to-end tests.')
   if (response.status === 404) throw new Error('Scenario not found.')
-  if (response.status === 400) throw new Error('Provide a base URL and map every step.')
+  if (response.status === 400) {
+    // The backend explains which input was rejected, e.g. a blocked internal address.
+    const failure: unknown = await response.json().catch(() => null)
+    const message = (failure as { message?: unknown } | null)?.message
+    throw new Error(typeof message === 'string' && message ? message : 'Provide a base URL and map every step.')
+  }
   if (!response.ok) throw new Error('The end-to-end test failed to start. Please try again.')
 
   const envelope: unknown = await response.json().catch(() => null)

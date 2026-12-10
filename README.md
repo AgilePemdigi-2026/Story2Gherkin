@@ -462,6 +462,13 @@ Aksi yang didukung: `open`, `fill`, `click`, `assert_visible`, `assert_text`, `a
 (1–50 langkah). Hanya skenario berstatus valid yang dapat dijalankan. Batas waktu 10 detik per
 langkah dan 60 detik per run. Langkah setelah kegagalan ditandai `SKIPPED`.
 
+Browser berjalan di server, sehingga `base_url` wajib berupa alamat publik. Alamat privat,
+loopback, link-local (termasuk metadata cloud), dan nama service Docker ditolak dengan HTTP 400.
+Seluruh koneksi browser, termasuk redirect dan request dari script halaman, melewati proxy yang
+memblokir alamat tersebut. `open` hanya boleh berisi path pada host `base_url` (mis. `/login`).
+Untuk pengembangan lokal saja, set `E2E_ALLOW_PRIVATE_TARGETS=true` di `backend/.env` agar
+aplikasi di `localhost` dapat diuji; **jangan** aktifkan di server.
+
 </details>
 
 ### Golden Dataset dan Evaluasi (QA)

@@ -133,6 +133,9 @@ func RegisterDependencies(injector *do.Injector) {
 					scenRepo.NewBehatRunRepository(db),
 					scenRepo.NewReviewRepository(db),
 					userRepository,
+					// Never enable in a deployed environment: it lets the
+					// server-side browser reach Docker services and the LAN.
+					os.Getenv("E2E_ALLOW_PRIVATE_TARGETS") == "true",
 				),
 			), nil
 		},

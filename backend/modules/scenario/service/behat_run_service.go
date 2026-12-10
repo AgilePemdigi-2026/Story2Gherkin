@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
 	"time"
@@ -20,6 +21,9 @@ var (
 	ErrBehatForbidden = errors.New("only System Analysts may run end-to-end tests")
 	ErrBehatNotFound  = errors.New("scenario not found")
 	ErrBehatInvalid   = errors.New("invalid end-to-end test request")
+	// ErrBehatBlockedTarget prevents the server-side browser from reaching
+	// Docker services, the LAN, loopback or cloud metadata (SSRF).
+	ErrBehatBlockedTarget = errors.New("the base URL points to a private or internal network address")
 )
 
 const (
@@ -37,14 +41,23 @@ type behatRunService struct {
 	runs      repository.BehatRunRepository
 	scenarios repository.ReviewRepository
 	users     ReviewUserRepository
+	// allowPrivateTargets disables the network guard. Only for local
+	// development, where the application under test runs on localhost/LAN.
+	allowPrivateTargets bool
 }
 
 func NewBehatRunService(
 	runs repository.BehatRunRepository,
 	scenarios repository.ReviewRepository,
 	users ReviewUserRepository,
+	allowPrivateTargets bool,
 ) BehatRunService {
-	return &behatRunService{runs: runs, scenarios: scenarios, users: users}
+	return &behatRunService{
+		runs:                runs,
+		scenarios:           scenarios,
+		users:               users,
+		allowPrivateTargets: allowPrivateTargets,
+	}
 }
 
 func (s *behatRunService) authorize(ctx context.Context, userID string) (uuid.UUID, error) {
@@ -101,6 +114,14 @@ func (s *behatRunService) Run(
 	if err != nil {
 		return dto.BehatRunResponse{}, ErrBehatInvalid
 	}
+	var policy egressPolicy
+	if !s.allowPrivateTargets {
+		baseURL, _ := url.Parse(base)
+		if err := checkPublicHost(ctx, net.DefaultResolver, baseURL.Hostname()); err != nil {
+			return dto.BehatRunResponse{}, err
+		}
+		policy = publicOnly
+	}
 
 	run := &entities.BehatRun{
 		ID:         uuid.New(),
@@ -115,7 +136,7 @@ func (s *behatRunService) Run(
 	}
 
 	started := time.Now()
-	results, message := executeSteps(ctx, base, req.Steps)
+	results, message := executeSteps(ctx, base, req.Steps, policy)
 	run.Steps = results
 	run.Message = message
 	run.DurationMS = time.Since(started).Milliseconds()
@@ -203,24 +224,52 @@ type assertionError struct{ message string }
 
 func (e assertionError) Error() string { return e.message }
 
+// executeSteps runs the mapped steps in headless Chromium. A non-nil policy
+// routes every browser connection through an egress proxy that enforces it.
 func executeSteps(
 	parent context.Context,
 	base string,
 	steps []dto.BehatStepInput,
+	policy egressPolicy,
 ) ([]entities.BehatStepResult, string) {
 	ctx, cancel := context.WithTimeout(parent, behatTotalTimeout)
 	defer cancel()
 
-	allocCtx, cancelAlloc := chromedp.NewExecAllocator(ctx, append(
+	options := append(
 		chromedp.DefaultExecAllocatorOptions[:],
 		chromedp.NoSandbox,
 		chromedp.DisableGPU,
 		chromedp.Flag("disable-dev-shm-usage", true),
-	)...)
+	)
+
+	var proxy *egressProxy
+	if policy != nil {
+		var err error
+		if proxy, err = startEgressProxy(policy); err != nil {
+			return failAll(steps, "could not start the network guard: "+err.Error())
+		}
+		defer proxy.Close()
+		options = append(options,
+			chromedp.ProxyServer(proxy.URL()),
+			// Chromium bypasses proxies for loopback unless told otherwise.
+			chromedp.Flag("proxy-bypass-list", "<-loopback>"),
+			// WebRTC and QUIC use UDP, which would not pass through the proxy.
+			chromedp.Flag("force-webrtc-ip-handling-policy", "disable_non_proxied_udp"),
+			chromedp.Flag("disable-quic", true),
+		)
+	}
+
+	allocCtx, cancelAlloc := chromedp.NewExecAllocator(ctx, options...)
 	defer cancelAlloc()
 
 	browserCtx, cancelBrowser := chromedp.NewContext(allocCtx)
 	defer cancelBrowser()
+
+	// The first Run binds the browser's lifetime to its context. Start it on
+	// browserCtx so cancelling a step's timeout does not close the browser.
+	if err := chromedp.Run(browserCtx); err != nil {
+		return failAll(steps, "could not start the browser: "+err.Error())
+	}
 
 	results := make([]entities.BehatStepResult, 0, len(steps))
 	for index, step := range steps {
@@ -236,6 +285,11 @@ func executeSteps(
 				result.Status = "FAIL"
 			}
 			result.Message = err.Error()
+			if proxy != nil {
+				if blocked := proxy.Blocked(); len(blocked) > 0 {
+					result.Message += " (blocked request to private or internal address: " + blocked[len(blocked)-1] + ")"
+				}
+			}
 			results = append(results, result)
 			for rest := index + 1; rest < len(steps); rest++ {
 				results = append(results, entities.BehatStepResult{
@@ -251,6 +305,33 @@ func executeSteps(
 	return results, ""
 }
 
+// failAll reports an infrastructure error before any step could run.
+func failAll(steps []dto.BehatStepInput, message string) ([]entities.BehatStepResult, string) {
+	results := make([]entities.BehatStepResult, 0, len(steps))
+	for index, step := range steps {
+		result := entities.BehatStepResult{Index: index + 1, Text: step.Text, Status: "SKIPPED"}
+		if index == 0 {
+			result.Status, result.Message = "ERROR", message
+		}
+		results = append(results, result)
+	}
+	return results, message
+}
+
+// openURL joins the base URL and a path, refusing values such as "@other.host"
+// that would move navigation to a different host than the one validated.
+func openURL(base, path string) (string, error) {
+	baseURL, err := url.Parse(base)
+	if err != nil {
+		return "", assertionError{"invalid base URL"}
+	}
+	target, err := url.Parse(base + path)
+	if err != nil || target.Host != baseURL.Host || target.User != nil {
+		return "", assertionError{"open must stay on the base URL host; use a path such as /login"}
+	}
+	return target.String(), nil
+}
+
 func runStep(
 	ctx context.Context,
 	base string,
@@ -258,7 +339,11 @@ func runStep(
 ) error {
 	switch step.Action {
 	case "open":
-		return chromedp.Run(ctx, chromedp.Navigate(base+step.Value))
+		target, err := openURL(base, step.Value)
+		if err != nil {
+			return err
+		}
+		return chromedp.Run(ctx, chromedp.Navigate(target))
 
 	case "fill":
 		if step.Selector == "" {

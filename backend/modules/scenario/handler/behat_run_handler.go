@@ -72,6 +72,9 @@ func behatRunError(c *gin.Context, err error) {
 		status, message = http.StatusForbidden, "Only System Analysts may run end-to-end tests."
 	case errors.Is(err, service.ErrBehatNotFound):
 		status, message = http.StatusNotFound, "Scenario not found."
+	case errors.Is(err, service.ErrBehatBlockedTarget):
+		status, message = http.StatusBadRequest,
+			"The base URL must be a public address. Private and internal network addresses are blocked."
 	case errors.Is(err, service.ErrBehatInvalid):
 		status, message = http.StatusBadRequest, "Provide a valid base URL and mapped steps."
 	}
