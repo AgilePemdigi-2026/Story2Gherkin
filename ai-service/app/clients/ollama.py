@@ -27,6 +27,7 @@ class OllamaClient:
             "model": self.settings.ollama_model,
             "messages": build_messages(request, feedback),
             "stream": False,
+            "think": self.settings.ollama_think,
             "options": {
                 "temperature": 0,
                 "num_predict": self.settings.ollama_num_predict,
@@ -47,6 +48,10 @@ class OllamaClient:
         try:
             payload = response.json()
             content = payload["message"]["content"]
+            if payload.get("done_reason") == "length":
+                raise InvalidModelOutput(
+                    "Response truncated by token limit; return a shorter complete feature"
+                )
             if not isinstance(content, str) or not content.strip():
                 raise InvalidModelOutput("Empty model response")
             if payload.get("done") is not True:

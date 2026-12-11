@@ -31,7 +31,8 @@ func TestExecuteStepsKeepsBrowserAcrossLoginSteps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	results, message := executeSteps(t.Context(), server.URL, steps)
+	// nil policy: this checks the step runner against a local server, not the network guard.
+	results, message := executeSteps(t.Context(), server.URL, steps, nil)
 	if len(results) != len(steps) {
 		t.Fatalf("got %d step results, want %d: %s", len(results), len(steps), message)
 	}

@@ -22,7 +22,7 @@
 ## Daftar Isi
 
 - [Tentang Proyek](#tentang-proyek)
-- [Fitur dan Status](#fitur-dan-status)
+- [Fitur](#fitur)
 - [Arsitektur](#arsitektur)
 - [Teknologi](#teknologi)
 - [Struktur Repository](#struktur-repository)
@@ -31,122 +31,157 @@
 - [Menjalankan Aplikasi](#menjalankan-aplikasi)
 - [API](#api)
 - [Pengujian](#pengujian)
-- [Perintah Penting](#perintah-penting)
+- [CI/CD](#cicd)
 - [Kontribusi Tim](#kontribusi-tim)
 - [Kendala Umum](#kendala-umum)
+- [Dokumentasi Lain](#dokumentasi-lain)
 - [Referensi](#referensi)
 
 ## Tentang Proyek
 
-Story2Gherkin adalah proyek untuk membantu System Analyst dan QA menyusun skenario pengujian
-berformat **Gherkin**. Pengguna memberikan kebutuhan fitur, elemen GUI, dan gambaran alur,
-kemudian sistem membantu menghasilkan draft skenario `Given–When–Then` untuk ditinjau.
+Story2Gherkin membantu System Analyst dan QA menyusun skenario pengujian berformat
+**Gherkin**. Pengguna memberikan user story, daftar elemen GUI, dan gambaran alur (free
+scenario). Sistem kemudian menghasilkan draft skenario `Given–When–Then` untuk ditinjau,
+dikoreksi, dan divalidasi.
 
 Repository ini menyatukan tiga bagian aplikasi:
 
-- **Frontend:** antarmuka pengguna berbasis React.
-- **Backend:** REST API Go untuk autentikasi, proses bisnis, dan penyimpanan data.
-- **AI service:** layanan Python untuk berkomunikasi dengan LLM dan memvalidasi hasil generasi.
+- **Frontend:** antarmuka React untuk System Analyst dan QA.
+- **Backend:** REST API Go untuk autentikasi, otorisasi per role, orkestrasi, dan penyimpanan PostgreSQL.
+- **AI service:** layanan Python untuk generator LLM, generator rule-based (pembanding), dan validator Gherkin.
 
 Hasil AI merupakan draft. Sintaks Gherkin yang valid tetap perlu ditinjau untuk memastikan
 kesesuaiannya dengan aturan bisnis.
 
-## Fitur dan Status
+## Fitur
 
-| Bagian | Implementasi saat ini |
-| --- | --- |
-| Autentikasi | Endpoint register, login, logout, refresh token, dan reset password |
-| Generate scenario — Go | Endpoint dengan Bearer JWT, validasi input, retry terbatas, dan perhitungan cakupan GUI |
-| Penyimpanan | Model/migrasi pengguna, refresh token, generation request, dan hasil Gherkin |
-| AI service — Python | Pemanggilan Ollama, JSON terstruktur, validasi Pydantic, dan parser Gherkin |
-| Frontend | Kerangka React/Vite; halaman dan integrasi aplikasi masih dikembangkan |
-| Pengujian Go | Unit test handler/service dan BDD menggunakan Godog |
-| Pengujian Python | Suite unit/API/BDD sudah disiapkan; perlu ditambahkan ke repo sebelum menjalankan perintah test Python |
+Aplikasi memiliki dua role. Role dipilih saat registrasi dan menentukan halaman serta endpoint
+yang dapat diakses.
 
-> **Status integrasi:** kontrak generate Go dan Python masih berbeda. Go menerima
-> `gui_elements` dan `free_scenario`, sedangkan Python saat ini menerima `acceptance_criteria`,
-> `max_scenarios`, dan `language`. Referensi output juga berbeda:
-> `gui_element_ids` pada Go dan `criterion_ids` pada Python.
-> Kontrak input dan output perlu diselaraskan sebelum alur generate lintas layanan dapat dinyatakan selesai.
+### System Analyst (`system_analyst`)
+
+| Fitur | Halaman | Keterangan |
+| --- | --- | --- |
+| Generate scenario | `/generate` | Input user story, elemen GUI (1–30), dan free scenario. Hasil berisi maksimal 6 skenario bertag `positive`/`negative`/`edge` beserta persentase cakupan elemen GUI. |
+| Review scenario | `/review` | Mengoreksi Gherkin di editor, memvalidasi sintaks dan struktur, menyimpan koreksi, dan mengunduh file `.feature`. |
+| End-to-end test | panel di `/review` | Menjalankan langkah skenario di browser headless (Chromium via chromedp) terhadap URL aplikasi yang diuji, lalu menyimpan riwayat 10 run terakhir. |
+| History | `/history`, `/history/:id` | Riwayat permintaan generate dan hasilnya. |
+
+### Quality Assurance (`qa`)
+
+| Fitur | Halaman | Keterangan |
+| --- | --- | --- |
+| Golden Dataset | `/evaluation/golden-dataset` | Upload, ubah, dan hapus dataset referensi dalam format JSON. |
+| Run Evaluation | `/evaluation` | Menjalankan generator LLM dan rule-based untuk setiap item dataset, lalu memvalidasi keduanya dengan validator yang sama. |
+| Evaluation Report | `/evaluation/reports/:runId` | Ringkasan metrik, hasil per kasus, unduhan CSV, dan penghapusan report yang sudah selesai. |
+
+**Metrik evaluasi** per metode (LLM dan rule-based):
+
+- **Validation %**: persentase kasus dengan Gherkin valid. Penyebutnya seluruh kasus.
+- **GUI coverage %**: rata-rata persentase elemen GUI yang muncul di teks step.
+- **Acceptance criteria precision/recall/F1**: dihitung dengan pencocokan leksikal antara
+  acceptance criteria dan step `When`/`Then`. Sebuah criterion dianggap cocok bila minimal 60% kata
+  pentingnya muncul. Pencocokan ini belum mengenali sinonim.
+
+Status per kasus: `PASS` (valid, coverage 100%), `WARN` (valid, coverage < 100%), `FAIL` (tidak valid).
+Golden Gherkin disimpan sebagai referensi; belum ada skor kesamaan semantik terhadapnya.
+
+### Halaman publik
+
+`/` (beranda), `/about`, `/documentation`, `/login`, `/register`, `/forgot-password`, `/reset-password`.
 
 ## Arsitektur
-
-Diagram berikut menunjukkan pembagian tanggung jawab dan alur integrasi yang dituju.
-Status implementasinya mengikuti tabel di atas.
 
 ```mermaid
 flowchart LR
     UI["Frontend React"] --> API["Backend Go Gin"]
     API --> DB[("PostgreSQL")]
-    API --> AI["Python FastAPI"]
-    AI --> MODEL["Ollama / LLM"]
-    MODEL --> AI
-    AI --> API
-    API --> UI
+    API --> AI["AI service FastAPI"]
+    AI --> MODEL["Ollama / OpenRouter"]
+    API --> BROWSER["Chromium headless<br/>(end-to-end test)"]
 ```
 
-Backend menangani identitas pengguna dan penyimpanan. AI service menangani prompt,
-pemanggilan model, serta pemeriksaan hasil. Service key internal digunakan untuk komunikasi
-Go–Python; key ini berbeda dari JWT pengguna.
+- Browser hanya berkomunikasi dengan backend Go. Pada image produksi, nginx frontend meneruskan
+  `/api/` ke backend.
+- Backend memanggil AI service dengan header `X-AI-Service-Key`. Key internal ini berbeda dari JWT
+  pengguna dan tidak pernah dikirim ke browser.
+- AI service memproses satu permintaan generate LLM pada satu waktu. Permintaan lain saat generator
+  sibuk mendapat HTTP 503. Generate rule-based dan validate tidak memakai antrean ini.
+- Run Evaluation berjalan di goroutine dalam proses backend. Frontend membaca progres setiap 1,5 detik.
+
+### Alur generate
+
+1. Backend memvalidasi input, mencatat `generation_request` berstatus `PENDING`, lalu memanggil AI service.
+2. AI service meminta model menulis satu blok `Feature` (prompt `scenario-v3-text`). Teks diparse
+   dengan parser Gherkin resmi. Bila ditolak, model diberi umpan balik dan dicoba sekali lagi.
+3. Backend mengulang pemanggilan hingga 3 kali hanya bila AI service timeout atau tidak tersedia.
+4. Backend memeriksa struktur hasil, menghitung cakupan GUI, menyimpan `gherkin_scenario`, lalu
+   mengubah status permintaan menjadi `SUCCESS` atau `FAILED`.
 
 ## Teknologi
 
 | Kebutuhan | Teknologi |
 | --- | --- |
-| Frontend | React, TypeScript, Vite |
-| Backend | Go, Gin, GORM |
-| Dependency injection | samber/do |
-| Database | PostgreSQL |
-| Autentikasi | JWT, refresh token, bcrypt |
+| Frontend | React 19, TypeScript, Vite, React Router, lucide-react |
+| Backend | Go 1.26, Gin, GORM, samber/do (dependency injection) |
+| Database | PostgreSQL (Docker Compose memakai `postgres:16-alpine`) |
+| Autentikasi | JWT, refresh token, bcrypt, reset password via SMTP |
 | AI service | Python, FastAPI, Pydantic, HTTPX |
-| Model runtime | Ollama; model dikonfigurasi melalui environment |
-| Validasi skenario | Gherkin official parser |
-| Pengujian | Go testing, httptest, Godog, pytest, pytest-bdd, pytest-cov |
-| Kolaborasi | Git, GitHub Issues, Pull Requests |
+| Model runtime | Ollama (default) atau OpenRouter |
+| Validasi skenario | `gherkin-official` (parser Gherkin resmi) |
+| End-to-end test | chromedp + Chromium |
+| Pengujian | Go testing, Godog, pytest, pytest-bdd, behave |
+| Deployment | Docker Compose, GitHub Actions, Coolify |
 
 ## Struktur Repository
 
 ```text
 Story2Gherkin/
-├── README.md
-├── docs/assets/
-│   └── story2gherkin-logo.svg
-├── .github/ISSUE_TEMPLATE/
+├── .github/
+│   ├── ISSUE_TEMPLATE/
+│   └── workflows/               # ci.yml, cd.yml
+├── docker-compose.yml
+├── golden-dataset.json          # Contoh dataset untuk Run Evaluation
+├── docs/                        # Dokumentasi fitur, BDD, dan analisis
 ├── frontend/
-│   ├── public/
-│   ├── src/
-│   └── package.json
+│   ├── Docker/Dockerfile        # Build Vite + nginx
+│   ├── nginx.conf               # Proxy /api/ ke backend
+│   └── src/
+│       ├── pages/               # Halaman per fitur
+│       ├── components/          # Layout, editor review, panel E2E, guard role
+│       ├── services/            # Klien API per fitur
+│       └── hooks/
 ├── backend/
-│   ├── cmd/main.go             # Entry point API
-│   ├── config/                 # Database, logger, email
-│   ├── database/               # Entity dan migrasi GORM
-│   ├── middlewares/            # Autentikasi dan CORS
+│   ├── cmd/main.go              # Entry point API
+│   ├── config/                  # Database, logger, email
+│   ├── database/
+│   │   ├── entities/            # Entity GORM
+│   │   ├── migration.go         # AutoMigrate saat startup
+│   │   ├── golden_dataset_template.json
+│   │   └── seed_golden_dataset.sql
+│   ├── middlewares/             # Autentikasi JWT dan CORS
 │   ├── modules/
-│   │   ├── auth/
+│   │   ├── auth/                # Register, login, refresh, reset password
 │   │   ├── user/
-│   │   └── scenario/
-│   ├── pkg/                    # Helper, konstanta, respons API
-│   ├── providers/              # Penyusunan dependency
-│   ├── test/
-│   │   ├── auth/
-│   │   ├── scenario/
-│   │   └── bdd/features/
-│   ├── .env.example
-│   └── go.mod
+│   │   └── scenario/            # Generate, review, history, golden dataset,
+│   │                            # evaluation run/report, end-to-end test
+│   ├── pkg/                     # Helper, konstanta, respons API
+│   ├── providers/core.go        # Wiring dependency
+│   ├── docker/Dockerfile
+│   └── test/                    # Unit, integrasi PostgreSQL, dan BDD (Godog)
 └── ai-service/
     ├── app/
-    │   ├── main.py             # FastAPI dan endpoint internal
-    │   ├── config.py
-    │   ├── schemas.py
-    │   ├── prompts.py
-    │   ├── llm_client.py
-    │   ├── generator.py
-    │   └── requirements.txt
-    └── .env.example
+    │   ├── main.py              # Aplikasi FastAPI
+    │   ├── api/routes/          # health, generate, review (validate)
+    │   ├── clients/             # Ollama dan OpenRouter
+    │   ├── core/config.py       # Pembacaan environment
+    │   ├── schemas/
+    │   └── services/            # generator, prompts, rule_based, validation
+    ├── tests/                   # unit, api, bdd (pytest-bdd), features (behave)
+    ├── Docker/Dockerfile
+    ├── requirements.txt
+    └── requirements-dev.txt
 ```
-
-Setelah suite pengujian Python ditambahkan, folder `ai-service/tests` berisi `unit`,
-`api`, dan `bdd` beserta konfigurasi `pytest.ini` dan `requirements-dev.txt`.
 
 ## Prasyarat
 
@@ -154,14 +189,14 @@ Setelah suite pengujian Python ditambahkan, folder `ai-service/tests` berisi `un
 | --- | --- |
 | Git | Mengambil kode dan mengelola branch |
 | Go | Sesuai `backend/go.mod`, saat ini `1.26.5` |
-| Python | `3.11+` untuk AI service |
-| Node.js dan npm | Gunakan Node.js `22.12+` atau `24+` yang kompatibel dengan dependency frontend |
-| PostgreSQL | Database lokal yang sudah berjalan |
-| Ollama | Diperlukan untuk inferensi model lokal |
-| pgAdmin / Apidog | Opsional, untuk pengelolaan database dan pengujian API manual |
+| Python | `3.11+`; image Docker dan CI memakai `3.12` |
+| Node.js dan npm | Node.js `22.12+` atau `24` (CI dan image Docker memakai `24`) |
+| PostgreSQL | Database lokal yang sudah berjalan, atau lewat Docker Compose |
+| Ollama | Untuk inferensi model lokal; tidak diperlukan bila memakai OpenRouter |
+| Chrome/Chromium | Hanya untuk fitur end-to-end test saat backend dijalankan langsung di host |
+| Docker | Opsional, untuk menjalankan seluruh stack dengan Compose |
 
-Model dapat dijalankan melalui CPU jika kapasitas perangkat mencukupi; waktu inferensi perlu diukur.
-Unit test yang memakai mock tidak memerlukan GPU atau model yang sedang berjalan.
+Unit test yang memakai mock tidak memerlukan GPU, model, maupun koneksi ke provider LLM.
 
 ## Instalasi dan Konfigurasi
 
@@ -174,30 +209,33 @@ git clone https://github.com/AgilePemdigi-2026/Story2Gherkin.git
 cd Story2Gherkin
 ```
 
-Gunakan branch tim yang memuat fitur yang ingin dijalankan. Struktur dan kontrak dalam README
-ini mengikuti implementasi yang diperiksa; periksa perubahan jika berpindah branch.
-
 ### 2. Siapkan PostgreSQL
 
-Pastikan layanan PostgreSQL aktif. pgAdmin digunakan sebagai alat pengelola, bukan pengganti
-proses server database.
-
-Pada Query Tool yang terhubung ke database `postgres`, buat database jika belum ada:
+Buat database bila belum ada:
 
 ```sql
 CREATE DATABASE story2gherkin;
 ```
 
-Kemudian buka Query Tool pada database **story2gherkin**, lalu jalankan:
+Backend menjalankan `CREATE EXTENSION IF NOT EXISTS "uuid-ossp"` dan migrasi tabel secara
+otomatis saat start. Akun PostgreSQL yang dipakai perlu izin membuat extension dan tabel. Bila
+tidak, aktifkan extension secara manual dengan akun yang berwenang.
 
-```sql
-CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+### 3. Buat secret
+
+```powershell
+$secretBytes = New-Object byte[] 32
+$rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+$rng.GetBytes($secretBytes)
+[Convert]::ToBase64String($secretBytes)
+$rng.Dispose()
 ```
 
-Gunakan akun PostgreSQL yang memiliki izin membuat tabel pada database tersebut.
-Migrasi tabel dijalankan otomatis ketika backend mulai.
+Jalankan dua kali untuk memperoleh `JWT_SECRET` dan `AI_SERVICE_KEY` yang berbeda.
+`AI_SERVICE_KEY` minimal 32 karakter dan harus sama di backend dan AI service; AI service
+menolak start bila key terlalu pendek atau masih berupa placeholder.
 
-### 3. Siapkan environment backend
+### 4. Environment backend
 
 ```powershell
 Copy-Item backend/.env.example backend/.env
@@ -228,109 +266,86 @@ SMTP_AUTH_EMAIL=email-pengirim@gmail.com
 SMTP_AUTH_PASSWORD=GANTI_DENGAN_APP_PASSWORD
 ```
 
-`DB_HOST=postgres` pada contoh bawaan mengasumsikan hostname tersebut tersedia.
-Untuk instalasi PostgreSQL lokal di atas, gunakan `127.0.0.1`.
-SMTP diperlukan saat mengirim email reset password. Sesuaikan pengirim dan kredensial
-dengan layanan email yang digunakan; untuk Gmail gunakan App Password.
+- `DB_HOST=postgres` pada `.env.example` hanya berlaku di jaringan Docker Compose. Untuk
+  PostgreSQL lokal, gunakan `127.0.0.1`.
+- Backend membaca `.env` dari direktori kerja dan berhenti bila file tidak ditemukan.
+- SMTP hanya diperlukan untuk email reset password. Untuk Gmail, gunakan App Password.
 
-### 4. Buat secret dan konfigurasi AI service
-
-Untuk membuat secret acak:
-
-```powershell
-$secretBytes = New-Object byte[] 32
-$rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-$rng.GetBytes($secretBytes)
-[Convert]::ToBase64String($secretBytes)
-$rng.Dispose()
-```
-
-Jalankan dua kali untuk memperoleh nilai `JWT_SECRET` dan `AI_SERVICE_KEY` yang berbeda.
-Gunakan nilai `AI_SERVICE_KEY` yang sama pada backend dan AI service.
+### 5. Environment AI service
 
 ```powershell
 Copy-Item ai-service/.env.example ai-service/.env
 ```
 
-Isi `ai-service/.env`:
+Variabel utama `ai-service/.env`:
 
-```dotenv
-OLLAMA_URL=http://127.0.0.1:11434
-OLLAMA_MODEL=qwen3.5:4b
-OLLAMA_TIMEOUT_SECONDS=120
-AI_SERVICE_KEY=SECRET_INTERNAL_YANG_SAMA_DENGAN_BACKEND
-```
+| Variabel | Keterangan |
+| --- | --- |
+| `LLM_PROVIDER` | `ollama` (default) atau `openrouter` |
+| `OLLAMA_URL` | Alamat Ollama yang dapat dijangkau AI service, mis. `http://127.0.0.1:11434` |
+| `OLLAMA_MODEL` | Wajib saat memakai Ollama; harus sama dengan nama di `ollama list` |
+| `OLLAMA_NUM_CTX` / `OLLAMA_NUM_PREDICT` | Context window dan batas token keluaran. `.env.example` memakai `8192` / `4096` |
+| `OPENROUTER_API_KEY`, `OPENROUTER_MODEL` | Wajib hanya bila `LLM_PROVIDER=openrouter` |
+| `OPENROUTER_FALLBACKS`, `OPENROUTER_PROVIDER_ORDER`, `OPENROUTER_REASONING_EFFORT`, `OPENROUTER_MAX_TOKENS` | Opsi OpenRouter tambahan |
+| `LLM_TIMEOUT_SECONDS` | Timeout generate, 1–300 detik (default 120) |
+| `AI_SERVICE_KEY` | Sama dengan nilai di `backend/.env` |
 
-Simpan nilai asli hanya di environment lokal. Commit `.env.example` dengan placeholder,
-bukan `.env` yang berisi kredensial. Jika secret sudah ter-push, ganti nilainya.
+Simpan nilai asli hanya di `.env` lokal. Commit `.env.example` dengan placeholder saja; bila secret
+sudah ter-push, ganti nilainya.
 
-### 5. Pasang dependency
-
-Backend:
+### 6. Pasang dependency
 
 ```powershell
 cd backend
 go mod download
 cd ..
-```
 
-AI service:
-
-```powershell
 cd ai-service
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r app/requirements.txt
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 cd ..
-```
 
-Frontend:
-
-```powershell
 cd frontend
 npm ci
 cd ..
 ```
 
-### 6. Siapkan model
+`requirements-dev.txt` sudah memuat `requirements.txt` beserta pytest. Untuk runtime saja,
+gunakan `requirements.txt`.
 
-Pasang [Ollama untuk Windows](https://docs.ollama.com/windows), kemudian buka kembali terminal:
+### 7. Siapkan model (Ollama)
 
 ```powershell
 ollama --version
-ollama pull qwen3.5:4b
+ollama pull <nama-model>
+ollama list
 ```
 
-`qwen3.5:4b` adalah model awal pada konfigurasi, bukan hasil evaluasi final proyek.
-Nama model bisa diganti melalui `OLLAMA_MODEL`. Perintah `pull` mengunduh model siap pakai;
-tidak diperlukan training atau fine-tuning untuk menjalankan alur awal ini.
-[Detail model di Ollama](https://ollama.com/library/qwen3.5:4b).
+Gunakan model yang sama dengan `OLLAMA_MODEL`. Model pada `.env.example` hanya titik awal,
+bukan hasil evaluasi final. Ukuran model perlu disesuaikan dengan memori perangkat.
 
 ## Menjalankan Aplikasi
 
-Pastikan PostgreSQL dan Ollama berjalan, lalu gunakan terminal terpisah untuk setiap service.
-Setiap perintah di bawah dimulai dari **root repository**.
+### Opsi A — Langsung di host (pengembangan)
 
-### Terminal 1 — AI service
+Pastikan PostgreSQL dan Ollama berjalan, lalu gunakan terminal terpisah. Setiap perintah dimulai
+dari **root repository**.
+
+**Terminal 1 — AI service**
 
 ```powershell
 cd ai-service
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8001
 ```
 
-Jalankan melalui Uvicorn agar relative import Python bekerja. Jika memakai environment
-lain yang sudah aktif, gunakan `python -m uvicorn` dari environment tersebut.
-
-### Terminal 2 — Backend
+**Terminal 2 — Backend**
 
 ```powershell
 cd backend
 go run ./cmd
 ```
 
-Jalankan dari folder `backend` karena aplikasi membaca `.env` pada direktori kerja.
-Entry point saat ini adalah `cmd/main.go`.
-
-### Terminal 3 — Frontend
+**Terminal 3 — Frontend**
 
 ```powershell
 cd frontend
@@ -339,65 +354,77 @@ npm run dev
 
 | Layanan | Alamat lokal |
 | --- | --- |
-| Frontend | `http://localhost:5173`, atau alamat yang ditampilkan Vite |
+| Frontend | `http://localhost:5173` |
 | Backend API | `http://localhost:8888/api/v1` |
 | AI service health | `http://127.0.0.1:8001/health` |
 | AI service API docs | `http://127.0.0.1:8001/docs` |
 | Ollama | `http://127.0.0.1:11434` |
 
-Ollama Windows biasanya berjalan di background setelah instalasi. Jika belum aktif,
-jalankan `ollama serve` pada terminal tambahan.
-Respons `{"status":"ok"}` dari health Python hanya menunjukkan proses hidup, bukan kesiapan model.
-Frontend saat ini masih menampilkan template sampai halaman aplikasi diimplementasikan.
+Frontend memanggil `VITE_API_URL`, dengan default `http://localhost:8888/api/v1`. Respons
+`{"status":"ok"}` dari health AI service hanya menunjukkan proses hidup, bukan kesiapan model.
+
+Pada mode dev, halaman report dapat menampilkan data contoh lewat `/evaluation/reports/demo`.
+
+### Opsi B — Docker Compose
+
+`docker-compose.yml` menjalankan `postgres`, `backend`, `ai-service`, dan `frontend` (nginx).
+Ollama **tidak** termasuk; `OLLAMA_URL` harus menunjuk ke Ollama yang dapat dijangkau dari container.
+
+Buat file `.env` di root repository (dibaca Compose untuk substitusi variabel):
+
+```dotenv
+DB_USER=postgres
+DB_PASS=GANTI_DENGAN_PASSWORD_DATABASE
+DB_NAME=story2gherkin_db
+JWT_SECRET=GANTI_DENGAN_SECRET_JWT_ACAK
+AI_SERVICE_KEY=GANTI_DENGAN_SECRET_INTERNAL_ACAK
+OLLAMA_URL=http://host.docker.internal:11434
+OLLAMA_MODEL=<nama-model>
+```
+
+```powershell
+docker compose up -d --build
+```
+
+File Compose tidak mempublikasikan port ke host. Tambahkan `ports` pada service `frontend` (mis.
+`"8080:80"`) bila ingin membukanya langsung dari browser lokal. Image backend sudah memuat
+Chromium untuk fitur end-to-end test.
 
 ## API
 
-Gunakan `Content-Type: application/json` untuk request JSON.
+Semua endpoint backend berada di bawah prefix `/api/v1`. Endpoint selain `/auth/*` membutuhkan
+header `Authorization: Bearer <access_token>`. Kolom role menunjukkan role yang diizinkan oleh service.
 
-### API publik — Backend Go
+### Autentikasi
 
 | Metode | Endpoint | Fungsi |
 | --- | --- | --- |
-| POST | `/api/v1/auth/register` | Membuat akun |
-| POST | `/api/v1/auth/login` | Mendapatkan access token dan refresh token |
-| POST | `/api/v1/auth/logout` | Mengembalikan respons logout |
-| POST | `/api/v1/auth/refresh` | Memperbarui token |
-| POST | `/api/v1/auth/password-reset/send` | Mengirim email reset password |
-| POST | `/api/v1/auth/password-reset/reset` | Mengganti password memakai token reset |
-| POST | `/api/v1/scenarios/generate` | Meminta generate; membutuhkan Bearer token |
+| POST | `/auth/register` | Membuat akun (`role`: `qa` atau `system_analyst`) |
+| POST | `/auth/login` | Mendapatkan access token dan refresh token |
+| POST | `/auth/logout` | Mengembalikan respons sukses (lihat catatan di bawah) |
+| POST | `/auth/refresh` | Memperbarui token |
+| POST | `/auth/password-reset/send` | Mengirim email reset password |
+| POST | `/auth/password-reset/reset` | Mengganti password memakai token reset |
+
+**Logout** tidak mencabut token di server. Frontend bertanggung jawab menghapus token dan state
+autentikasi.
+
+### Skenario (System Analyst)
+
+| Metode | Endpoint | Fungsi |
+| --- | --- | --- |
+| POST | `/scenarios/generate` | Generate skenario dari user story |
+| GET | `/scenarios` | Daftar skenario milik pengguna |
+| GET | `/scenarios/:id` | Detail skenario beserta hasil validasi |
+| PUT | `/scenarios/:id` | Menyimpan koreksi Gherkin |
+| GET | `/scenarios/:id/download` | Mengunduh file `.feature` |
+| POST | `/scenarios/:id/behat-runs` | Menjalankan end-to-end test di browser headless |
+| GET | `/scenarios/:id/behat-runs` | Riwayat end-to-end test (10 terakhir) |
+| GET | `/history` | Riwayat generate |
+| GET | `/history/:id` | Detail riwayat generate |
 
 <details>
-<summary><strong>Contoh request register dan login</strong></summary>
-
-Register:
-
-```json
-{
-  "name": "Pengguna Uji",
-  "email": "pengguna@example.com",
-  "password": "PasswordUji123!",
-  "role": "qa"
-}
-```
-
-Role pada model pengguna: `qa` dan `system_analyst`.
-
-Login:
-
-```json
-{
-  "email": "pengguna@example.com",
-  "password": "PasswordUji123!"
-}
-```
-
-Gunakan `data.access_token` pada header `Authorization: Bearer TOKEN` untuk endpoint terlindungi.
-Jangan mengirim refresh token sebagai access token.
-
-</details>
-
-<details>
-<summary><strong>Kontrak generate pada backend Go</strong></summary>
+<summary><strong>Contoh request generate</strong></summary>
 
 ```json
 {
@@ -407,84 +434,155 @@ Jangan mengirim refresh token sebagai access token.
 }
 ```
 
-Backend memvalidasi input, mencatat generation request, dan memanggil AI service.
-Hasil yang diterima divalidasi, cakupan GUI dihitung, lalu hasil disimpan.
-Input ini masih perlu dipetakan ke kontrak Python sebelum alur lintas service berhasil.
+Batas input: `user_story` 10–8000 karakter, `gui_elements` 1–30 item (masing-masing ≤ 200
+karakter), `free_scenario` 10–4000 karakter.
+
+Respons memuat `scenario_id`, `feature` (`feature_name`, `scenarios[]` dengan `name`, `kind`,
+`gui_element_ids`, `given`, `when`, `then`, serta `warnings`), `gherkin`, dan `duration_ms`.
+Elemen GUI yang tidak disebut di step dilaporkan pada `warnings`.
 
 </details>
 
-### API internal — Python
+<details>
+<summary><strong>Contoh request end-to-end test</strong></summary>
+
+```json
+{
+  "base_url": "https://app-yang-diuji.example.com",
+  "scenario": "Valid login",
+  "values": { "email": "qa@example.com", "password": "rahasia" }
+}
+```
+
+Langkah diambil dari teks Gherkin skenario yang disimpan. `scenario` memilih skenario berdasarkan
+nama (kosong berarti skenario pertama), dan `values` mengisi placeholder `<nama>` pada step.
+Pola step yang didukung:
+
+| Step | Aksi |
+| --- | --- |
+| `I open "/login"` | Membuka path pada `base_url` |
+| `I fill "Email" with "<email>"` | Mengisi input berdasarkan placeholder, name, id, aria-label, atau label |
+| `I click "Masuk"` | Mengklik tombol, tautan, atau elemen `role="button"` berdasarkan teksnya |
+| `I see "Dashboard"` | Menunggu teks muncul di halaman |
+| `the URL contains "/dashboard"` | Menunggu URL memuat teks tersebut |
+
+Hanya skenario berstatus valid yang dapat dijalankan. Batas waktu 10 detik per langkah dan
+60 detik per run. Langkah setelah kegagalan ditandai `SKIPPED`.
+
+Browser berjalan di server, sehingga `base_url` wajib berupa alamat publik. Alamat privat,
+loopback, link-local (termasuk metadata cloud), dan nama service Docker ditolak dengan HTTP 400.
+Seluruh koneksi browser, termasuk redirect dan request dari script halaman, melewati proxy yang
+memblokir alamat tersebut. `I open "..."` hanya boleh berisi path pada host `base_url` (mis. `/login`).
+Untuk pengembangan lokal saja, set `E2E_ALLOW_PRIVATE_TARGETS=true` di `backend/.env` agar
+aplikasi di `localhost` dapat diuji; **jangan** aktifkan di server.
+
+</details>
+
+### Golden Dataset dan Evaluasi (QA)
+
+| Metode | Endpoint | Fungsi |
+| --- | --- | --- |
+| POST | `/golden-datasets` | Upload dataset (multipart: `name`, `description`, `file`) |
+| GET | `/golden-datasets` | Daftar dataset |
+| GET | `/golden-datasets/:id` | Detail dataset |
+| PUT | `/golden-datasets/:id` | Mengubah nama/deskripsi, opsional mengganti file |
+| DELETE | `/golden-datasets/:id` | Menghapus dataset |
+| POST | `/evaluation-runs` | Memulai Run Evaluation untuk sebuah dataset |
+| GET | `/evaluation-runs/:run_id/progress` | Progres run (`QUEUED`, `RUNNING`, `COMPLETED`, `FAILED`) |
+| GET | `/evaluation-runs` | Daftar report |
+| GET | `/evaluation-runs/:run_id` | Detail report |
+| GET | `/evaluation-runs/:run_id/download` | Mengunduh report dalam CSV |
+| DELETE | `/evaluation-runs/:run_id` | Menghapus report yang sudah selesai |
+
+Hanya satu Run Evaluation yang dapat aktif pada satu waktu. HTTP 200 pada endpoint progres berarti
+status berhasil dibaca; hasil run dibaca dari `data.status`.
+
+<details>
+<summary><strong>Format file Golden Dataset</strong></summary>
+
+```json
+{
+  "items": [
+    {
+      "item_title": "Successful checkout",
+      "user_story_text": "As a customer, I want to complete checkout so that my order can be processed.",
+      "gui_elements": ["Cart", "Checkout button", "Shipping Address", "Payment Method", "Confirm button"],
+      "free_scenario_text": "The customer opens the cart, enters a shipping address, selects a payment method, and confirms the order.",
+      "expected_gherkin": "Feature: Checkout\n  Scenario: Successful order checkout\n    Given ...",
+      "acceptance_criteria": [
+        "customer clicks the Checkout button",
+        "order is recorded"
+      ]
+    }
+  ]
+}
+```
+
+Template lengkap: [`backend/database/golden_dataset_template.json`](backend/database/golden_dataset_template.json).
+Contoh dataset yang lebih besar: [`golden-dataset.json`](golden-dataset.json).
+
+</details>
+
+### API internal — AI service
+
+Dipanggil oleh backend, bukan oleh browser. Semua endpoint selain `/health` membutuhkan
+header `X-AI-Service-Key`.
 
 | Metode | Endpoint | Keterangan |
 | --- | --- | --- |
 | GET | `/health` | Liveness |
-| POST | `/internal/scenarios/generate` | Generate melalui LLM; membutuhkan `X-AI-Service-Key` |
+| POST | `/internal/scenarios/generate` | Generate via LLM; 503 bila generator sibuk/model tidak tersedia, 504 bila timeout, 502 bila output model tidak valid |
+| POST | `/internal/scenarios/generate-rule-based` | Generate baseline rule-based (tanpa LLM) |
+| POST | `/internal/scenarios/validate` | Validasi Gherkin dan hitung cakupan elemen GUI |
 
-Frontend menggunakan API Go. Service key internal tidak diberikan kepada browser.
-
-<details>
-<summary><strong>Kontrak generate pada Python saat ini</strong></summary>
-
-```json
-{
-  "user_story": "As a registered user, I want to log in.",
-  "acceptance_criteria": [
-    "Valid credentials allow login.",
-    "An incorrect password is rejected."
-  ],
-  "max_scenarios": 4,
-  "language": "en"
-}
-```
-
-Respons Python memuat `feature`, `gherkin`, `model`, `prompt_version`, dan `duration_ms`.
-Model diminta menghasilkan JSON terstruktur, kemudian Pydantic dan parser Gherkin memeriksanya.
-Warning disertakan jika ada acceptance criteria yang tidak direferensikan hasil.
-
-</details>
-
-**Perilaku logout saat ini:** endpoint mengembalikan sukses tanpa mencabut token.
-Frontend bertanggung jawab menghapus access token, refresh token, dan state autentikasi.
-Jangan menganggap respons logout sebagai bukti token lama sudah tidak bisa digunakan.
+Body generate sama dengan kontrak backend (`user_story`, `gui_elements`, `free_scenario`).
+Validator hanya mendukung keyword `Feature`, `Scenario`, `Given`, `When`, `Then`, `And`;
+`Background`, `Rule`, dan `Scenario Outline` belum didukung.
 
 ## Pengujian
 
-### Go — Unit test dan BDD
+### Backend (Go)
 
 Dari folder `backend`:
 
 ```powershell
+go vet ./...
 go test ./...
-go test ./test/auth/... -count=1 -v
-go test ./test/scenario/... -count=1 -v
 go test ./test/bdd -count=1 -v
 ```
 
-BDD Go menggunakan Godog dan file `.feature` di `backend/test/bdd/features`.
-Test dengan stub memeriksa aturan/response aplikasi, bukan membuktikan koneksi database
-atau kualitas model LLM yang sebenarnya.
-
-### Python — Setelah suite pengujian ditambahkan
-
-Pastikan `tests/`, `pytest.ini`, `.coveragerc`, dan `requirements-dev.txt` tersedia di `ai-service`.
-File-file ini belum ditemukan pada snapshot repo yang menjadi dasar README ini.
+- BDD memakai Godog dengan file `.feature` di `backend/test/bdd/features`.
+- Tes integrasi PostgreSQL (mis. `test/scenario/evaluation_report`) hanya berjalan bila
+  `TEST_DATABASE_URL` diisi dan dilewati bila tidak. Helper hanya menerima database bernama
+  `story2gherkin_test` atau `story2gherkin_migration_test`:
 
 ```powershell
-cd ai-service
-.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+$env:TEST_DATABASE_URL = "postgres://user:pass@localhost:5432/story2gherkin_test?sslmode=disable"
+go test -count=1 -v ./test/scenario/evaluation_report
+```
+
+### AI service (Python)
+
+Dari folder `ai-service`:
+
+```powershell
+# Seluruh unit test (config, schema, prompt, generator, client LLM, rule-based, validator)
 .\.venv\Scripts\python.exe -m pytest tests/unit -v
-.\.venv\Scripts\python.exe -m pytest tests/api -v
-.\.venv\Scripts\python.exe -m pytest tests/bdd -v
+
+# Suite yang dijalankan CI
+.\.venv\Scripts\python.exe -m pytest tests/unit/test_review_validation.py tests/api/test_review_api.py --noconftest -q -o addopts=
 ```
 
-Untuk seluruh test dan laporan coverage:
+`tests/unit/test_llm_client.py::test_openrouter_sends_api_key` ditandai `xfail` karena
+`OpenRouterClient` belum mengirim header `Authorization`. Hapus marker tersebut setelah bug
+diperbaiki; tes akan gagal sebagai pengingat bila bug sudah diperbaiki tetapi marker masih ada.
 
-```powershell
-.\.venv\Scripts\python.exe -m pytest tests --cov=app --cov-branch --cov-report=term-missing --cov-report=html
-```
+> **Catatan:** `tests/api/test_api.py` dan `tests/bdd` masih memakai fixture kontrak lama
+> (`acceptance_criteria`, output JSON) di `tests/support.py`, sehingga sebagian besar tesnya
+> gagal. Keduanya perlu diperbarui sebelum seluruh suite dan laporan coverage dapat dijalankan.
 
-BDD Python menggunakan pytest-bdd. Test memakai HTTP mock agar tidak memerlukan GPU atau provider berbayar.
-Hasil PASS dan coverage tinggi tidak menggantikan pengujian kontrak antarservice serta review kualitas hasil model.
+Tes memakai HTTP mock dan memblokir koneksi jaringan nyata, sehingga tidak memerlukan GPU
+atau provider berbayar. Hasil PASS tidak menggantikan review kualitas output model.
 
 ### Frontend
 
@@ -495,20 +593,17 @@ npm run lint
 npm run build
 ```
 
-Lint dan build bukan unit test UI. Script test frontend belum tersedia pada `package.json` saat ini.
+Belum ada suite unit test UI maupun script `test` di `package.json`.
 
-## Perintah Penting
+## CI/CD
 
-| Direktori kerja | Perintah | Kegunaan |
-| --- | --- | --- |
-| `backend` | `go run ./cmd` | Menjalankan API |
-| `backend` | `go test ./...` | Menjalankan test Go |
-| `backend` | `go test ./test/bdd -v` | Menjalankan BDD Go |
-| `ai-service` | `python -m uvicorn app.main:app --port 8001` | Menjalankan Python dari environment aktif |
-| `ai-service` | `python -m pytest -q` | Menjalankan suite Python jika sudah dipasang |
-| `frontend` | `npm run dev` | Menjalankan Vite |
-| `frontend` | `npm run build` | Build frontend |
-| Terminal dengan Ollama | `ollama list` | Melihat model yang sudah diunduh |
+- **CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) berjalan pada pull request ke
+  `develop`, `main`, dan `feat/evaluation`, serta push ke `develop` dan `main`:
+  - backend: `go vet`, `go test -race` dengan PostgreSQL service (`TEST_DATABASE_URL` tersedia), `go build`;
+  - frontend: `npm ci`, `npm run lint`, `npm run build`;
+  - AI service: tes validator review (lihat perintah di atas).
+- **CD** ([`.github/workflows/cd.yml`](.github/workflows/cd.yml)) memicu deployment Coolify setelah
+  CI sukses pada push ke `main`, selama `main` belum bergerak ke commit lain.
 
 ## Kontribusi Tim
 
@@ -517,7 +612,7 @@ Lint dan build bukan unit test UI. Script test frontend belum tersedia pada `pac
 3. Buat branch fitur dari `develop` terbaru.
 4. Kerjakan perubahan dan jalankan test yang relevan.
 5. Buat Pull Request ke `develop` dan minta review anggota tim.
-6. Gabungkan `develop` ke `main` setelah target sprint dan validasi tim terpenuhi.
+6. Gabungkan `develop` ke `main` setelah target sprint dan validasi tim terpenuhi; push ke `main` memicu deployment.
 
 ```powershell
 git switch develop
@@ -525,34 +620,53 @@ git pull --ff-only origin develop
 git switch -c feat/nama-fitur
 ```
 
-Gunakan template Feature melalui **Issues → New issue**. Konfigurasinya berada di
-`.github/ISSUE_TEMPLATE/`. Cantumkan issue terkait pada Pull Request.
-Periksa perubahan sebelum commit; `.env`, virtual environment, token, dan log tidak ikut dipush.
+Gunakan template Feature melalui **Issues → New issue** (`.github/ISSUE_TEMPLATE/`). Cantumkan
+issue terkait pada Pull Request. `.env`, virtual environment, token, dan log tidak ikut di-push.
 
 ## Kendala Umum
 
 | Pesan atau kondisi | Pemeriksaan |
 | --- | --- |
-| `open .env: ... file specified` | Pastikan `backend/.env` ada dan jalankan Go dari folder backend. |
+| `open .env: ... file specified` | Pastikan `backend/.env` ada dan jalankan Go dari folder `backend`. |
 | `password authentication failed` | Cocokkan username/password PostgreSQL dengan environment. |
 | `database does not exist` | Buat database pada server PostgreSQL yang digunakan aplikasi. |
-| `uuid_generate_v4() does not exist` | Aktifkan `uuid-ossp` pada database aplikasi. |
+| `uuid_generate_v4() does not exist` | Akun database tidak dapat membuat extension; aktifkan `uuid-ossp` secara manual. |
+| `Set AI_SERVICE_KEY to a random secret...` | Isi `AI_SERVICE_KEY` minimal 32 karakter di `ai-service/.env`. |
+| `Set OLLAMA_MODEL...` | Isi `OLLAMA_MODEL` sesuai `ollama list`. |
 | `cannot find main module` | Jalankan perintah Go dari folder yang berisi `go.mod`. |
 | `ollama is not recognized` | Install Ollama dan buka ulang terminal/VS Code. |
-| `attempted relative import` | Jalankan `python -m uvicorn app.main:app` dari folder ai-service. |
-| `.venv\Scripts\python.exe` tidak ditemukan | Buat virtual environment atau gunakan Python dari environment yang sudah aktif. |
-| HTTP 401 saat generate | Periksa access token login dan header Bearer. |
-| HTTP 502 saat generate | Periksa kontrak input/output Go–Python, service key, dan validitas output model. |
-| HTTP 503 saat generate | Periksa proses Python/Ollama, model yang tersedia, dan slot generator. |
-| HTTP 504 saat generate | Periksa durasi inferensi serta timeout; cocokkan kapasitas perangkat dengan model. |
-| `no Go files` pada folder test | Pastikan file tersimpan sebagai `*_test.go`, bukan `.test` atau `.txt`. |
+| `attempted relative import` | Jalankan `python -m uvicorn app.main:app` dari folder `ai-service`. |
+| HTTP 401 dari backend | Periksa access token dan header Bearer. |
+| HTTP 403 dari backend | Role akun tidak sesuai fitur (System Analyst vs QA). |
+| HTTP 401 dari AI service | `AI_SERVICE_KEY` backend dan AI service berbeda. |
+| HTTP 502 saat generate | Output model tidak lolos parser/validasi; coba lagi atau ganti model. |
+| HTTP 503 saat generate | Generator sedang memproses permintaan lain, atau Ollama/model tidak tersedia. |
+| HTTP 504 saat generate | Inferensi melebihi `LLM_TIMEOUT_SECONDS`; sesuaikan timeout atau ukuran model. |
+| End-to-end test berstatus `ERROR` | Chrome/Chromium tidak ditemukan oleh backend, atau `base_url` tidak dapat dijangkau dari backend. |
+| Run Evaluation ditolak | Run lain masih aktif, atau dataset tidak memiliki item. |
+| `no Go files` pada folder test | Pastikan file tersimpan sebagai `*_test.go`. |
+
+## Dokumentasi Lain
+
+| Dokumen | Isi |
+| --- | --- |
+| [`ai-service/README.md`](ai-service/README.md) | Menjalankan AI service dengan Ollama |
+| [`ai-service/README_OPENROUTER.md`](ai-service/README_OPENROUTER.md) | Konfigurasi OpenRouter |
+| [`docs/RUN_EVALUATION_ANALYSIS.md`](docs/RUN_EVALUATION_ANALYSIS.md) | Analisis dan perbaikan Run Evaluation, serta risiko lanjutan |
+| [`docs/EVALUATION_REPORT_API.md`](docs/EVALUATION_REPORT_API.md) | Kontrak API Evaluation Report |
+| [`docs/REVIEW_SCENARIO.md`](docs/REVIEW_SCENARIO.md), [`docs/REVIEW_BDD.md`](docs/REVIEW_BDD.md) | Fitur review skenario |
+| [`docs/GOLDEN_DATASET_BDD.md`](docs/GOLDEN_DATASET_BDD.md) | BDD Golden Dataset |
+| [`docs/ROLE_NAVIGATION.md`](docs/ROLE_NAVIGATION.md) | Navigasi berdasarkan role |
+| [`docs/DOCUMENTATION.md`](docs/DOCUMENTATION.md) | Dokumentasi umum proyek |
 
 ## Referensi
 
 - [Gin](https://gin-gonic.com/docs/)
+- [GORM](https://gorm.io/docs/)
 - [FastAPI](https://fastapi.tiangolo.com/)
-- [Ollama untuk Windows](https://docs.ollama.com/windows)
-- [Qwen3.5 pada Ollama](https://ollama.com/library/qwen3.5:4b)
+- [Ollama](https://docs.ollama.com/)
+- [OpenRouter](https://openrouter.ai/docs)
 - [Gherkin](https://cucumber.io/docs/gherkin/)
+- [chromedp](https://github.com/chromedp/chromedp)
+- [Godog](https://github.com/cucumber/godog)
 - [pytest-bdd](https://pytest-bdd.readthedocs.io/en/stable/)
-

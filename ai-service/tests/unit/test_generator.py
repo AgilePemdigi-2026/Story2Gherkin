@@ -4,93 +4,82 @@ from types import SimpleNamespace
 import pytest
 from gherkin.parser import Parser
 
-from app import generator as module
-from app.generator import ScenarioGenerator, render_gherkin
-from app.llm_client import InvalidModelOutput, ModelUnavailable
-from app.schemas import GeneratedFeature, GenerateRequest
-from tests.support import feature_payload, request_payload
+from app.clients.base import InvalidModelOutput, ModelUnavailable
+from app.schemas.generate import GeneratedFeature, GenerateRequest
+from app.services import generator as module
+from app.services.generator import MAX_ATTEMPTS, ScenarioGenerator, extract_feature_block, render_gherkin
+from app.services.prompts import FEW_SHOT_ASSISTANT, FEW_SHOT_USER, PROMPT_VERSION
+from tests.support import generate_request_payload, generated_feature_payload, gherkin_output
 
 pytestmark = pytest.mark.unit
 
 
 class FakeModel:
-    def __init__(self, data=None, error=None):
-        self.data = data if data is not None else feature_payload()
-        self.error = error
-        self.calls = 0
-        self.request = None
+    """Returns the queued raw texts in order; the last one repeats."""
 
-    async def generate(self, request):
-        self.calls += 1
-        self.request = request
+    def __init__(self, *outputs, error=None):
+        self.outputs = list(outputs) or [gherkin_output()]
+        self.error = error
+        self.feedback = []
+
+    async def generate(self, request, feedback=None):
+        self.feedback.append(feedback)
         if self.error:
             raise self.error
-        return GeneratedFeature.model_validate(self.data)
+        return self.outputs[min(len(self.feedback), len(self.outputs)) - 1]
 
 
-def generate(model=None, request=None):
-    model = model or FakeModel()
-    request = request or GenerateRequest.model_validate(request_payload())
-    return asyncio.run(ScenarioGenerator(model, "test-model").generate(request))
+def make_request(**overrides):
+    return GenerateRequest.model_validate({**generate_request_payload(), **overrides})
 
 
-def test_generate_returns_parseable_gherkin_and_metadata(monkeypatch):
+def generate(model=None, request=None, timeout=120):
+    generator = ScenarioGenerator(model or FakeModel(), "test-model", timeout)
+    return asyncio.run(generator.generate(request or make_request()))
+
+
+def feature(*scenarios, name="User login"):
+    return f"Feature: {name}\n\n" + "\n".join(scenarios)
+
+
+def scenario(name, tags="@positive @gui-1", steps=("Given a page", "When the user acts", "Then a result is shown")):
+    lines = [f"  {tags}"] if tags else []
+    lines.append(f"  Scenario: {name}")
+    lines.extend(f"    {step}" for step in steps)
+    return "\n".join(lines) + "\n"
+
+
+def test_generate_returns_structured_feature_and_metadata(monkeypatch):
     ticks = iter([10.0, 10.125])
     monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
     model = FakeModel()
-    request = GenerateRequest.model_validate(request_payload())
-    response = generate(model, request)
-    parsed = Parser().parse(response.gherkin)
-    assert len(parsed["feature"]["children"]) == 2
-    assert response.model == "test-model" and response.prompt_version == "scenario-v1"
+    response = generate(model)
+
+    assert response.feature.model_dump() == generated_feature_payload()
+    assert len(Parser().parse(response.gherkin)["feature"]["children"]) == 2
+    assert response.model == "test-model"
+    assert response.prompt_version == PROMPT_VERSION
     assert response.duration_ms == 125
-    assert response.feature.warnings == []
-    assert model.request is request and model.calls == 1
+    assert model.feedback == [None]
 
 
-def test_renderer_uses_and_for_additional_steps():
-    data = feature_payload()
-    scenario = data["scenarios"][0]
-    scenario["given"].append("the login page is open")
-    scenario["when"].append("the login button is pressed")
-    scenario["then"].append("the dashboard is visible")
-    text = render_gherkin(GeneratedFeature.model_validate(data))
-    assert "    And the login page is open\n" in text
-    assert "    And the login button is pressed\n" in text
-    assert "    And the dashboard is visible\n" in text
-    assert text.endswith("\n")
-    assert len(Parser().parse(text)["feature"]["children"]) == 2
+def test_model_name_reported_by_client_is_preferred():
+    model = FakeModel()
+    model.last_model = "vendor/actual-model"
+    assert generate(model).model == "vendor/actual-model"
 
 
-@pytest.mark.parametrize("fault", ["too_many", "duplicate_name", "unknown_reference"])
-def test_semantically_invalid_structure_rejected(fault):
-    data = feature_payload()
-    request = GenerateRequest.model_validate(request_payload())
-    if fault == "too_many":
-        request.max_scenarios = 1
-    elif fault == "duplicate_name":
-        data["scenarios"][1]["name"] = data["scenarios"][0]["name"].upper()
-    else:
-        data["scenarios"][0]["criterion_ids"] = [3]
-    with pytest.raises(InvalidModelOutput):
-        generate(FakeModel(data), request)
+def test_prose_and_code_fence_around_feature_are_removed():
+    text = "Here is the feature:\n```gherkin\n" + gherkin_output() + "```\nLet me know if you need more."
+    block = extract_feature_block(text)
+    assert block.startswith("Feature: User login")
+    assert "```" not in block and "Let me know" not in block
+    assert generate(FakeModel(text)).feature.model_dump() == generated_feature_payload()
 
 
-def test_uncovered_criteria_warning_preserves_existing_warnings():
-    data = feature_payload()
-    data["scenarios"] = data["scenarios"][:1]
-    data["warnings"] = ["A product decision still needs clarification."]
-    response = generate(FakeModel(data))
-    assert response.feature.warnings == [data["warnings"][0], "Uncovered acceptance criteria: 2"]
-
-
-def test_uncovered_warning_stays_within_schema_limit():
-    data = feature_payload()
-    data["scenarios"] = data["scenarios"][:1]
-    data["warnings"] = [f"Existing warning {i}" for i in range(20)]
-    response = generate(FakeModel(data))
-    assert len(response.feature.warnings) == 20
-    assert response.feature.warnings[-1] == "Uncovered acceptance criteria: 2"
+def test_text_without_feature_is_rejected():
+    with pytest.raises(InvalidModelOutput, match="No feature block found"):
+        extract_feature_block("I cannot write scenarios for this request.")
 
 
 def test_parser_failure_is_translated(monkeypatch):
@@ -101,19 +90,99 @@ def test_parser_failure_is_translated(monkeypatch):
         generate()
 
 
-def test_parser_count_mismatch_is_rejected(monkeypatch):
-    monkeypatch.setattr(module.Parser, "parse", lambda *args, **kwargs: {"feature": {"children": []}})
-    with pytest.raises(InvalidModelOutput):
-        generate()
+def test_kind_tags_are_read_and_default_to_positive():
+    text = feature(
+        scenario("Boundary value", tags="@edge @gui-1"),
+        scenario("Rejected input", tags="@negative @gui-1"),
+        scenario("Untagged kind", tags="@gui-2"),
+    )
+    kinds = [s.kind for s in generate(FakeModel(text)).feature.scenarios]
+    assert kinds == ["edge", "negative", "positive"]
+
+
+def test_gui_tags_are_deduplicated_and_sorted():
+    text = feature(scenario("Both elements", tags="@gui-2 @gui-1 @gui-2"))
+    assert generate(FakeModel(text)).feature.scenarios[0].gui_element_ids == [1, 2]
+
+
+def test_gui_ids_fall_back_to_element_names_in_steps():
+    steps = ("Given the login page is open", "When the user clicks the LOGIN BUTTON", "Then the dashboard is shown")
+    text = feature(scenario("No gui tag", tags="@positive", steps=steps))
+    assert generate(FakeModel(text)).feature.scenarios[0].gui_element_ids == [1]
+
+
+def test_steps_are_capped_at_five_per_keyword():
+    steps = [f"Given precondition {i}" for i in range(7)] + ["When the user acts", "Then a result is shown"]
+    text = feature(scenario("Long setup", steps=steps))
+    given = generate(FakeModel(text)).feature.scenarios[0].given
+    assert given == [f"precondition {i}" for i in range(5)]
+
+
+@pytest.mark.parametrize("text,message", [
+    (feature(scenario("Unknown element", tags="@gui-3")), "Unknown GUI element reference"),
+    (feature(scenario("No element", tags="@positive")), "no GUI element reference"),
+    (feature(scenario("Login"), scenario("LOGIN")), "Duplicate scenario name"),
+    (feature(*(scenario(f"Scenario {i}") for i in range(7))), "Too many scenarios"),
+    ("Feature: Empty\n", "No scenarios found"),
+    (feature(scenario("", tags="@gui-1")), "Empty scenario name"),
+    (feature(scenario("No outcome", steps=("Given a page", "When the user acts"))), "missing Given/When/Then"),
+    (feature(scenario("Starts with And", steps=("And a page", "When the user acts", "Then done"))),
+     "First step must be Given"),
+])
+def test_invalid_model_output_is_retried_with_feedback_then_rejected(text, message):
+    model = FakeModel(text)
+    with pytest.raises(InvalidModelOutput, match=message):
+        generate(model)
+    assert len(model.feedback) == MAX_ATTEMPTS
+    assert model.feedback[0] is None
+    assert message in model.feedback[1]
+
+
+def test_feedback_retry_recovers_with_corrected_output():
+    model = FakeModel(feature(scenario("Unknown element", tags="@gui-9")), gherkin_output())
+    response = generate(model)
+    assert response.feature.feature_name == "User login"
+    assert model.feedback[0] is None
+    assert "Unknown GUI element reference" in model.feedback[1]
+
+
+def test_schema_violation_is_fed_back_to_the_model():
+    too_long = ("Given a page", "When the user " + "x" * 500, "Then a result is shown")
+    model = FakeModel(feature(scenario("Long step", steps=too_long)), gherkin_output())
+    generate(model)
+    assert model.feedback[1].startswith("Invalid generated fields")
+
+
+def test_prompt_few_shot_example_is_accepted_by_the_generator():
+    request = make_request(
+        user_story=FEW_SHOT_USER["user_story"],
+        gui_elements=[element["text"] for element in FEW_SHOT_USER["gui_elements"]],
+        free_scenario=FEW_SHOT_USER["free_scenario"],
+    )
+    scenarios = generate(FakeModel(FEW_SHOT_ASSISTANT), request).feature.scenarios
+    assert [(s.kind, s.gui_element_ids) for s in scenarios] == [("positive", [1]), ("negative", [2])]
+
+
+def test_renderer_uses_and_for_additional_steps():
+    data = generated_feature_payload()
+    first = data["scenarios"][0]
+    first["given"].append("the login page is open")
+    first["then"].append("the user name is visible")
+    text = render_gherkin(GeneratedFeature.model_validate(data))
+    assert "    Given the user is on the login page\n    And the login page is open\n" in text
+    assert "    When the user enters a valid password in the Password field\n    And the user clicks" in text
+    assert "    Then the dashboard is shown\n    And the user name is visible\n" in text
+    assert text.endswith("\n")
+    assert len(Parser().parse(text)["feature"]["children"]) == 2
 
 
 def test_overall_deadline_includes_inference():
     class BlockedModel:
-        async def generate(self, request):
+        async def generate(self, request, feedback=None):
             await asyncio.Event().wait()
-    request = GenerateRequest.model_validate(request_payload())
+
     with pytest.raises(TimeoutError):
-        asyncio.run(ScenarioGenerator(BlockedModel(), "fake", 0.01).generate(request))
+        generate(BlockedModel(), timeout=0.01)
 
 
 def test_cancellation_propagates():
@@ -121,8 +190,8 @@ def test_cancellation_propagates():
         generate(FakeModel(error=asyncio.CancelledError()))
 
 
-def test_upstream_error_is_not_retried_in_python():
+def test_upstream_error_is_not_retried_in_the_generator():
     model = FakeModel(error=ModelUnavailable())
     with pytest.raises(ModelUnavailable):
         generate(model)
-    assert model.calls == 1
+    assert model.feedback == [None]
