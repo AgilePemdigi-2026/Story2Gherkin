@@ -99,8 +99,21 @@ def test_ollama_request_and_result():
         "model": "fixture-model:1b",
         "messages": build_messages(make_request()),
         "stream": False,
+        "think": False,
         "options": {"temperature": 0, "num_predict": 1024, "num_ctx": 8192},
     }
+
+
+def test_ollama_thinking_can_be_enabled_explicitly():
+    upstream = Upstream(ollama_reply())
+    call(OllamaClient, replace(OLLAMA, ollama_think=True), upstream)
+    assert json.loads(upstream.requests[0].content)["think"] is True
+
+
+def test_ollama_truncated_response_explains_the_token_limit():
+    # A thinking model can spend the whole token budget before the Gherkin ends.
+    with pytest.raises(InvalidModelOutput, match="truncated by token limit"):
+        call(OllamaClient, OLLAMA, Upstream(ollama_reply(content="Feature: Login\n  Scenario:", done_reason="length")))
 
 
 def test_ollama_forwards_validator_feedback():

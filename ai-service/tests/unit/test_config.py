@@ -7,7 +7,7 @@ pytestmark = pytest.mark.unit
 SERVICE_KEY = "test-only-internal-service-key-123456789"
 ENV_NAMES = (
     "LLM_PROVIDER", "LLM_BASE_URL", "LLM_MODEL", "LLM_TIMEOUT_SECONDS", "AI_SERVICE_KEY",
-    "OLLAMA_URL", "OLLAMA_MODEL", "OLLAMA_NUM_CTX", "OLLAMA_NUM_PREDICT",
+    "OLLAMA_URL", "OLLAMA_MODEL", "OLLAMA_NUM_CTX", "OLLAMA_NUM_PREDICT", "OLLAMA_THINK",
     "OPENROUTER_BASE_URL", "OPENROUTER_API_KEY", "OPENROUTER_MODEL", "OPENROUTER_FALLBACKS",
     "OPENROUTER_MAX_TOKENS", "OPENROUTER_REASONING_EFFORT", "OPENROUTER_PROVIDER_ORDER",
     "OPENROUTER_TIMEOUT_SECONDS",
@@ -40,8 +40,24 @@ def test_ollama_is_the_default_provider(clean_env):
     assert settings.ollama_model == "fixture-model:1b"
     assert settings.ollama_num_ctx == 4096
     assert settings.ollama_num_predict == 2048
+    assert settings.ollama_think is False
     assert settings.timeout_seconds == 120
     assert settings.service_key == SERVICE_KEY
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("true", True), (" TRUE ", True), ("1", True), ("yes", True), ("on", True),
+    ("false", False), ("0", False), ("no", False), ("off", False), ("", False),
+])
+def test_ollama_think_values(clean_env, value, expected):
+    clean_env.setenv("OLLAMA_THINK", value)
+    assert config.Settings.from_env().ollama_think is expected
+
+
+def test_invalid_ollama_think_rejected(clean_env):
+    clean_env.setenv("OLLAMA_THINK", "maybe")
+    with pytest.raises(ValueError, match="OLLAMA_THINK"):
+        config.Settings.from_env()
 
 
 def test_ollama_values_are_normalized(clean_env):
