@@ -8,6 +8,15 @@ from dotenv import load_dotenv
 ENV_FILE = Path(__file__).resolve().parent.parent.parent / ".env"
 
 
+def _parse_bool(name: str, value: str) -> bool:
+    normalized = value.strip().lower()
+    if normalized in {"true", "1", "yes", "on"}:
+        return True
+    if normalized in {"false", "0", "no", "off", ""}:
+        return False
+    raise ValueError(f"{name} must be true or false")
+
+
 @dataclass(frozen=True)
 class Settings:
     provider: str = "ollama"
@@ -22,6 +31,9 @@ class Settings:
     ollama_model: str = ""
     ollama_num_ctx: int = 8192
     ollama_num_predict: int = 4096
+    # Thinking models (e.g. Qwen3) otherwise reason at length before answering,
+    # which is slow on CPU and can use up OLLAMA_NUM_PREDICT before any Gherkin.
+    ollama_think: bool = False
     service_key: str = ""
     timeout_seconds: float = 120
 
@@ -48,6 +60,7 @@ class Settings:
             ollama_model=(os.getenv("OLLAMA_MODEL") or os.getenv("LLM_MODEL", "")).strip(),
             ollama_num_ctx=int(os.getenv("OLLAMA_NUM_CTX", "4096")),
             ollama_num_predict=int(os.getenv("OLLAMA_NUM_PREDICT", "2048")),
+            ollama_think=_parse_bool("OLLAMA_THINK", os.getenv("OLLAMA_THINK", "false")),
             service_key=os.getenv("AI_SERVICE_KEY", ""),
             timeout_seconds=float(os.getenv("LLM_TIMEOUT_SECONDS", os.getenv("OPENROUTER_TIMEOUT_SECONDS", "120"))),
         )
