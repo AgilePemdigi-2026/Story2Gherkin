@@ -449,23 +449,30 @@ Elemen GUI yang tidak disebut di step dilaporkan pada `warnings`.
 ```json
 {
   "base_url": "https://app-yang-diuji.example.com",
-  "steps": [
-    { "text": "the user opens the login page", "action": "open", "value": "/login" },
-    { "text": "the user fills the Password field", "action": "fill", "selector": "#password", "value": "rahasia" },
-    { "text": "the user clicks the Login button", "action": "click", "selector": "button[type=submit]" },
-    { "text": "the dashboard appears", "action": "assert_url", "value": "/dashboard" }
-  ]
+  "scenario": "Valid login",
+  "values": { "email": "qa@example.com", "password": "rahasia" }
 }
 ```
 
-Aksi yang didukung: `open`, `fill`, `click`, `assert_visible`, `assert_text`, `assert_url`
-(1–50 langkah). Hanya skenario berstatus valid yang dapat dijalankan. Batas waktu 10 detik per
-langkah dan 60 detik per run. Langkah setelah kegagalan ditandai `SKIPPED`.
+Langkah diambil dari teks Gherkin skenario yang disimpan. `scenario` memilih skenario berdasarkan
+nama (kosong berarti skenario pertama), dan `values` mengisi placeholder `<nama>` pada step.
+Pola step yang didukung:
+
+| Step | Aksi |
+| --- | --- |
+| `I open "/login"` | Membuka path pada `base_url` |
+| `I fill "Email" with "<email>"` | Mengisi input berdasarkan placeholder, name, id, aria-label, atau label |
+| `I click "Masuk"` | Mengklik tombol, tautan, atau elemen `role="button"` berdasarkan teksnya |
+| `I see "Dashboard"` | Menunggu teks muncul di halaman |
+| `the URL contains "/dashboard"` | Menunggu URL memuat teks tersebut |
+
+Hanya skenario berstatus valid yang dapat dijalankan. Batas waktu 10 detik per langkah dan
+60 detik per run. Langkah setelah kegagalan ditandai `SKIPPED`.
 
 Browser berjalan di server, sehingga `base_url` wajib berupa alamat publik. Alamat privat,
 loopback, link-local (termasuk metadata cloud), dan nama service Docker ditolak dengan HTTP 400.
 Seluruh koneksi browser, termasuk redirect dan request dari script halaman, melewati proxy yang
-memblokir alamat tersebut. `open` hanya boleh berisi path pada host `base_url` (mis. `/login`).
+memblokir alamat tersebut. `I open "..."` hanya boleh berisi path pada host `base_url` (mis. `/login`).
 Untuk pengembangan lokal saja, set `E2E_ALLOW_PRIVATE_TARGETS=true` di `backend/.env` agar
 aplikasi di `localhost` dapat diuji; **jangan** aktifkan di server.
 

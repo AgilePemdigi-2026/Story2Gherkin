@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/url"
+	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -123,6 +126,29 @@ func (s *behatRunService) Run(
 		policy = publicOnly
 	}
 
+	parsed := parseFeature(scenario.GherkinText)
+	if len(parsed) == 0 {
+		return dto.BehatRunResponse{}, ErrBehatInvalid
+	}
+	target := parsed[0]
+	if req.Scenario != "" {
+		found := false
+		for _, item := range parsed {
+			if item.Name == req.Scenario {
+				target, found = item, true
+				break
+			}
+		}
+		if !found {
+			return dto.BehatRunResponse{}, ErrBehatInvalid
+		}
+	}
+
+	steps, err := parseSteps(target.Steps, req.Values)
+	if err != nil {
+		return dto.BehatRunResponse{}, ErrBehatInvalid
+	}
+
 	run := &entities.BehatRun{
 		ID:         uuid.New(),
 		ScenarioID: scenario.ID,
@@ -136,7 +162,7 @@ func (s *behatRunService) Run(
 	}
 
 	started := time.Now()
-	results, message := executeSteps(ctx, base, req.Steps, policy)
+	results, message := executeSteps(context.Background(), base, steps, policy)
 	run.Steps = results
 	run.Message = message
 	run.DurationMS = time.Since(started).Milliseconds()
@@ -193,6 +219,103 @@ func normalizeBaseURL(raw string) (string, error) {
 	return strings.TrimRight(u.String(), "/"), nil
 }
 
+type behatScenario struct {
+	Name  string
+	Steps []string
+}
+
+// parseFeature extracts scenarios and their step text from saved Gherkin.
+func parseFeature(gherkin string) []behatScenario {
+	scenarios := []behatScenario{}
+	current := -1
+	for _, line := range strings.Split(gherkin, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(strings.ToLower(trimmed), "scenario:") {
+			scenarios = append(scenarios, behatScenario{
+				Name: strings.TrimSpace(trimmed[len("scenario:"):]),
+			})
+			current = len(scenarios) - 1
+			continue
+		}
+		if current < 0 {
+			continue
+		}
+		for _, keyword := range []string{"Given ", "When ", "Then ", "And ", "But "} {
+			if strings.HasPrefix(trimmed, keyword) {
+				scenarios[current].Steps = append(
+					scenarios[current].Steps,
+					strings.TrimSpace(trimmed[len(keyword):]),
+				)
+				break
+			}
+		}
+	}
+	return scenarios
+}
+
+type behatStep struct {
+	Text   string
+	Action string
+	Target string
+	Value  string
+}
+
+var behatStepPatterns = []struct {
+	action  string
+	pattern *regexp.Regexp
+}{
+	{"open", regexp.MustCompile(`^I open "([^"]+)"$`)},
+	{"fill", regexp.MustCompile(`^I fill "([^"]+)" with "([^"]*)"$`)},
+	{"click", regexp.MustCompile(`^I click "([^"]+)"$`)},
+	{"assert_text", regexp.MustCompile(`^I see "([^"]+)"$`)},
+	{"assert_url", regexp.MustCompile(`^the URL contains "([^"]+)"$`)},
+}
+
+var placeholderPattern = regexp.MustCompile(`<([A-Za-z0-9_]+)>`)
+
+func substitute(text string, values map[string]string) (string, error) {
+	missing := ""
+	result := placeholderPattern.ReplaceAllStringFunc(text, func(match string) string {
+		key := match[1 : len(match)-1]
+		value, ok := values[key]
+		if !ok {
+			missing = key
+			return match
+		}
+		return value
+	})
+	if missing != "" {
+		return "", fmt.Errorf("missing value for <%s>", missing)
+	}
+	return result, nil
+}
+
+func parseSteps(texts []string, values map[string]string) ([]behatStep, error) {
+	steps := make([]behatStep, 0, len(texts))
+	for _, original := range texts {
+		resolved, err := substitute(original, values)
+		if err != nil {
+			return nil, err
+		}
+		matched := false
+		for _, candidate := range behatStepPatterns {
+			if match := candidate.pattern.FindStringSubmatch(resolved); match != nil {
+				step := behatStep{Text: original, Action: candidate.action, Target: match[1]}
+				if len(match) > 2 {
+					step.Value = match[2]
+				}
+				steps = append(steps, step)
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return nil, fmt.Errorf("unsupported step: %s", original)
+		}
+	}
+	return steps, nil
+}
+
 func overallStatus(results []entities.BehatStepResult) entities.BehatRunStatus {
 	status := entities.BehatRunPass
 	for _, result := range results {
@@ -224,12 +347,12 @@ type assertionError struct{ message string }
 
 func (e assertionError) Error() string { return e.message }
 
-// executeSteps runs the mapped steps in headless Chromium. A non-nil policy
-// routes every browser connection through an egress proxy that enforces it.
+// executeSteps runs the steps in headless Chromium. A non-nil policy routes
+// every browser connection through an egress proxy that enforces it.
 func executeSteps(
 	parent context.Context,
 	base string,
-	steps []dto.BehatStepInput,
+	steps []behatStep,
 	policy egressPolicy,
 ) ([]entities.BehatStepResult, string) {
 	ctx, cancel := context.WithTimeout(parent, behatTotalTimeout)
@@ -240,6 +363,7 @@ func executeSteps(
 		chromedp.NoSandbox,
 		chromedp.DisableGPU,
 		chromedp.Flag("disable-dev-shm-usage", true),
+		chromedp.CombinedOutput(os.Stderr),
 	)
 
 	var proxy *egressProxy
@@ -265,20 +389,22 @@ func executeSteps(
 	browserCtx, cancelBrowser := chromedp.NewContext(allocCtx)
 	defer cancelBrowser()
 
-	// The first Run binds the browser's lifetime to its context. Start it on
-	// browserCtx so cancelling a step's timeout does not close the browser.
-	if err := chromedp.Run(browserCtx); err != nil {
-		return failAll(steps, "could not start the browser: "+err.Error())
-	}
-
 	results := make([]entities.BehatStepResult, 0, len(steps))
+	if len(steps) == 0 {
+		return results, ""
+	}
+	// The first Do owns the Chrome session for the lifetime of its context.
+	err := chromedp.Do(browserCtx)
 	for index, step := range steps {
 		result := entities.BehatStepResult{Index: index + 1, Text: step.Text, Status: "PASS"}
-		stepCtx, cancelStep := context.WithTimeout(browserCtx, behatStepTimeout)
-		err := runStep(stepCtx, base, step)
-		cancelStep()
+		if err == nil {
+			stepCtx, cancelStep := context.WithTimeout(browserCtx, behatStepTimeout)
+			err = runStep(stepCtx, base, step)
+			cancelStep()
+		}
 
 		if err != nil {
+			log.Printf("behat step %d failed: %v", index+1, err)
 			result.Status = "ERROR"
 			var assertion assertionError
 			if errors.As(err, &assertion) {
@@ -306,7 +432,7 @@ func executeSteps(
 }
 
 // failAll reports an infrastructure error before any step could run.
-func failAll(steps []dto.BehatStepInput, message string) ([]entities.BehatStepResult, string) {
+func failAll(steps []behatStep, message string) ([]entities.BehatStepResult, string) {
 	results := make([]entities.BehatStepResult, 0, len(steps))
 	for index, step := range steps {
 		result := entities.BehatStepResult{Index: index + 1, Text: step.Text, Status: "SKIPPED"}
@@ -332,69 +458,100 @@ func openURL(base, path string) (string, error) {
 	return target.String(), nil
 }
 
-func runStep(
-	ctx context.Context,
-	base string,
-	step dto.BehatStepInput,
-) error {
+func runStep(ctx context.Context, base string, step behatStep) error {
 	switch step.Action {
 	case "open":
-		target, err := openURL(base, step.Value)
+		target, err := openURL(base, step.Target)
 		if err != nil {
 			return err
 		}
-		return chromedp.Run(ctx, chromedp.Navigate(target))
+		return chromedp.Do(ctx, chromedp.Navigate(target))
 
 	case "fill":
-		if step.Selector == "" {
-			return assertionError{"selector is required for fill"}
-		}
-		return chromedp.Run(ctx,
-			chromedp.WaitVisible(step.Selector, chromedp.ByQuery),
-			chromedp.SendKeys(step.Selector, step.Value, chromedp.ByQuery),
+		selector := inputXPath(step.Target)
+		return chromedp.Do(ctx,
+			chromedp.WaitVisible(selector),
+			chromedp.SendKeys(selector, step.Value),
 		)
 
 	case "click":
-		if step.Selector == "" {
-			return assertionError{"selector is required for click"}
-		}
-		return chromedp.Run(ctx,
-			chromedp.WaitVisible(step.Selector, chromedp.ByQuery),
-			chromedp.Click(step.Selector, chromedp.ByQuery),
+		selector := clickXPath(step.Target)
+		return chromedp.Do(ctx,
+			chromedp.WaitVisible(selector),
+			chromedp.Click(selector),
 		)
 
-	case "assert_visible":
-		if step.Selector == "" {
-			return assertionError{"selector is required for assert_visible"}
+	case "assert_text", "assert_url":
+		read := chromedp.Text("body")
+		if step.Action == "assert_url" {
+			read = chromedp.Location()
 		}
-		if err := chromedp.Run(ctx, chromedp.WaitVisible(step.Selector, chromedp.ByQuery)); err != nil {
-			return assertionError{fmt.Sprintf("element %q is not visible", step.Selector)}
+		var last string
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			value, err := chromedp.Run(ctx, read)
+			if err == nil {
+				last = value
+				if strings.Contains(value, step.Target) {
+					return nil
+				}
+			} else if !errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
+			select {
+			case <-ctx.Done():
+				if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					return ctx.Err()
+				}
+				if step.Action == "assert_url" {
+					return assertionError{fmt.Sprintf("url %q does not contain %q before timeout", last, step.Target)}
+				}
+				return assertionError{fmt.Sprintf("text %q not found on the page before timeout", step.Target)}
+			case <-ticker.C:
+			}
 		}
-		return nil
-
-	case "assert_text":
-		var body string
-		if err := chromedp.Run(ctx,
-			chromedp.WaitVisible("body", chromedp.ByQuery),
-			chromedp.Text("body", &body, chromedp.ByQuery),
-		); err != nil {
-			return err
-		}
-		if !strings.Contains(body, step.Value) {
-			return assertionError{fmt.Sprintf("text %q not found on the page", step.Value)}
-		}
-		return nil
-
-	case "assert_url":
-		var location string
-		if err := chromedp.Run(ctx, chromedp.Location(&location)); err != nil {
-			return err
-		}
-		if !strings.Contains(location, step.Value) {
-			return assertionError{fmt.Sprintf("url %q does not contain %q", location, step.Value)}
-		}
-		return nil
 	}
 
 	return assertionError{"unsupported action: " + step.Action}
+}
+
+const asciiUpper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+const asciiLower = "abcdefghijklmnopqrstuvwxyz"
+
+var labelPrefixes = []string{
+	"tombol ", "kolom ", "field ", "button ", "input ", "link ", "tautan ", "menu ",
+}
+
+// cleanLabel drops common UI prefixes so "Tombol Masuk" matches the text "Masuk".
+func cleanLabel(label string) string {
+	lower := strings.ToLower(label)
+	for _, prefix := range labelPrefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return strings.TrimSpace(label[len(prefix):])
+		}
+	}
+	return label
+}
+
+func lowerContains(expr, value string) string {
+	return fmt.Sprintf("contains(translate(%s,%q,%q),%q)", expr, asciiUpper, asciiLower, strings.ToLower(value))
+}
+
+func inputXPath(label string) string {
+	value := cleanLabel(label)
+	return "//input[" + strings.Join([]string{
+		lowerContains("@placeholder", value),
+		lowerContains("@name", value),
+		lowerContains("@id", value),
+		lowerContains("@aria-label", value),
+		fmt.Sprintf("@id = //label[%s]/@for", lowerContains(".", value)),
+	}, " or ") + "]"
+}
+
+func clickXPath(label string) string {
+	value := cleanLabel(label)
+	text := lowerContains(".", value)
+	return "//button[" + text + "] | //a[" + text + "] | //input[" +
+		lowerContains("@value", value) + "] | //*[@role='button' and " + text + "]"
 }

@@ -1,14 +1,6 @@
 const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8888/api/v1'
 
-export type BehatAction = 'open' | 'fill' | 'click' | 'assert_text' | 'assert_visible' | 'assert_url'
 export type BehatStepStatus = 'PASS' | 'FAIL' | 'ERROR' | 'SKIPPED'
-
-export interface BehatStepInput {
-  text: string
-  action: BehatAction
-  selector?: string
-  value?: string
-}
 
 export interface BehatStepResult {
   index: number
@@ -49,7 +41,7 @@ async function send(path: string, init: RequestInit): Promise<unknown> {
     // The backend explains which input was rejected, e.g. a blocked internal address.
     const failure: unknown = await response.json().catch(() => null)
     const message = (failure as { message?: unknown } | null)?.message
-    throw new Error(typeof message === 'string' && message ? message : 'Provide a base URL and map every step.')
+    throw new Error(typeof message === 'string' && message ? message : 'Provide a base URL and every placeholder value.')
   }
   if (!response.ok) throw new Error('The end-to-end test failed to start. Please try again.')
 
@@ -63,12 +55,13 @@ async function send(path: string, init: RequestInit): Promise<unknown> {
 export async function runBehat(
   scenarioId: string,
   baseUrl: string,
-  steps: BehatStepInput[],
+  scenario: string,
+  values: Record<string, string>,
 ): Promise<BehatRun> {
   return (await send(`/${encodeURIComponent(scenarioId)}/behat-runs`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ base_url: baseUrl, steps }),
+    body: JSON.stringify({ base_url: baseUrl, scenario, values }),
   })) as BehatRun
 }
 
