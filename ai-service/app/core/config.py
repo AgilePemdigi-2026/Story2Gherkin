@@ -35,7 +35,9 @@ class Settings:
     # which is slow on CPU and can use up OLLAMA_NUM_PREDICT before any Gherkin.
     ollama_think: bool = False
     service_key: str = ""
-    timeout_seconds: float = 120
+    # Budget for one whole generate call, retries included. Keep it below the
+    # backend's AI_SERVICE_TIMEOUT_SECONDS (270s), which stays below nginx (300s).
+    timeout_seconds: float = 240
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -62,7 +64,7 @@ class Settings:
             ollama_num_predict=int(os.getenv("OLLAMA_NUM_PREDICT", "2048")),
             ollama_think=_parse_bool("OLLAMA_THINK", os.getenv("OLLAMA_THINK", "false")),
             service_key=os.getenv("AI_SERVICE_KEY", ""),
-            timeout_seconds=float(os.getenv("LLM_TIMEOUT_SECONDS", os.getenv("OPENROUTER_TIMEOUT_SECONDS", "120"))),
+            timeout_seconds=float(os.getenv("LLM_TIMEOUT_SECONDS", os.getenv("OPENROUTER_TIMEOUT_SECONDS", "240"))),
         )
         if len(settings.service_key.strip()) < 32 or settings.service_key.startswith("REPLACE_"):
             raise ValueError("Set AI_SERVICE_KEY to a random secret of at least 32 characters")

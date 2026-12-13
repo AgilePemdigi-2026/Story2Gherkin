@@ -257,8 +257,10 @@ func TestGenerateTimeoutFails(t *testing.T) {
 	if !errors.Is(err, service.ErrTimeout) {
 		t.Fatalf("error = %v, ingin ErrTimeout", err)
 	}
-	if stub.calls != service.MaxAttempts {
-		t.Errorf("retry = %d kali, ingin %d", stub.calls, service.MaxAttempts)
+	// Timeout tidak di-retry: AI-service sudah retry di dalam budget-nya,
+	// dan percobaan kedua akan melewati timeout reverse proxy.
+	if stub.calls != 1 {
+		t.Errorf("timeout harus 1 panggilan, dapat %d", stub.calls)
 	}
 	if len(scenRepo.rows) != 0 {
 		t.Error("timeout tanpa respons tidak boleh menyimpan scenario")

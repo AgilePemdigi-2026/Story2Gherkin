@@ -41,7 +41,7 @@ def test_ollama_is_the_default_provider(clean_env):
     assert settings.ollama_num_ctx == 4096
     assert settings.ollama_num_predict == 2048
     assert settings.ollama_think is False
-    assert settings.timeout_seconds == 120
+    assert settings.timeout_seconds == 240
     assert settings.service_key == SERVICE_KEY
 
 

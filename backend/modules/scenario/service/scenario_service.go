@@ -102,8 +102,11 @@ func (s *scenarioService) Generate(ctx context.Context, userID string, req dto.G
 		res, err := s.generator.Generate(ctx, req)
 		if err != nil {
 			if errors.Is(err, ErrTimeout) {
+				// No retry: the AI-service already retried within its own
+				// time budget, and a second full attempt would outlast the
+				// reverse proxy's read timeout.
 				lastErr, failErr = err.Error(), ErrTimeout
-				continue
+				break
 			}
 			if errors.Is(err, ErrUnavailable) {
 				lastErr, failErr = err.Error(), ErrUnavailable

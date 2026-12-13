@@ -287,7 +287,7 @@ Variabel utama `ai-service/.env`:
 | `OLLAMA_NUM_CTX` / `OLLAMA_NUM_PREDICT` | Context window dan batas token keluaran. `.env.example` memakai `8192` / `4096` |
 | `OPENROUTER_API_KEY`, `OPENROUTER_MODEL` | Wajib hanya bila `LLM_PROVIDER=openrouter` |
 | `OPENROUTER_FALLBACKS`, `OPENROUTER_PROVIDER_ORDER`, `OPENROUTER_REASONING_EFFORT`, `OPENROUTER_MAX_TOKENS` | Opsi OpenRouter tambahan |
-| `LLM_TIMEOUT_SECONDS` | Timeout generate, 1–300 detik (default 120) |
+| `LLM_TIMEOUT_SECONDS` | Total waktu satu generate termasuk retry internal, 1–300 detik (default 240). Harus lebih kecil dari `AI_SERVICE_TIMEOUT_SECONDS` backend (default 270), yang harus lebih kecil dari `proxy_read_timeout` nginx (300s) |
 | `AI_SERVICE_KEY` | Sama dengan nilai di `backend/.env` |
 
 Simpan nilai asli hanya di `.env` lokal. Commit `.env.example` dengan placeholder saja; bila secret
@@ -463,6 +463,8 @@ Pola step yang didukung:
 | `I open "/login"` | Membuka path pada `base_url` |
 | `I fill "Email" with "<email>"` | Mengisi input berdasarkan placeholder, name, id, aria-label, atau label |
 | `I click "Masuk"` | Mengklik tombol, tautan, atau elemen `role="button"` berdasarkan teksnya |
+| `I select "Female" from "Gender"` | Memilih opsi (berdasarkan teks atau value) pada `<select>` native; mencari select seperti `I fill` |
+| `I check "Terms"` / `I uncheck "Newsletter"` | Mencentang atau melepas checkbox/radio, termasuk yang dibungkus `<label>` atau ber-`role="checkbox"` |
 | `I see "Dashboard"` | Menunggu teks muncul di halaman |
 | `the URL contains "/dashboard"` | Menunggu URL memuat teks tersebut |
 

@@ -160,7 +160,29 @@ def test_prompt_few_shot_example_is_accepted_by_the_generator():
         free_scenario=FEW_SHOT_USER["free_scenario"],
     )
     scenarios = generate(FakeModel(FEW_SHOT_ASSISTANT), request).feature.scenarios
-    assert [(s.kind, s.gui_element_ids) for s in scenarios] == [("positive", [1]), ("negative", [2])]
+    assert [(s.kind, s.gui_element_ids) for s in scenarios] == [
+        ("positive", [1, 2, 3, 4]),
+        ("negative", [1, 2]),
+    ]
+    assert 'I select "Admin" from "Role dropdown"' in scenarios[0].when
+    assert 'I check "Remember me checkbox"' in scenarios[0].when
+
+
+def test_select_with_alias_is_normalized_to_canonical_form():
+    text = """Feature: Register
+
+  @positive @gui-1 @gui-2
+  Scenario: Pick gender
+    Given I open "/register"
+    When I select "Gender dropdown" with "<gender>"
+    And I click "Register button"
+    Then I see "Welcome"
+"""
+    request = make_request(gui_elements=["Gender dropdown", "Register button"])
+    response = generate(FakeModel(text), request)
+    assert response.feature.scenarios[0].when[0] == 'I select "<gender>" from "Gender dropdown"'
+    assert 'And I click "Register button"' in response.gherkin
+    assert 'When I select "<gender>" from "Gender dropdown"' in response.gherkin
 
 
 def test_renderer_uses_and_for_additional_steps():
