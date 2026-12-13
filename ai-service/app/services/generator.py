@@ -8,7 +8,7 @@ from pydantic import ValidationError
 from app.clients.base import InvalidModelOutput, ModelClient
 from app.schemas.generate import GeneratedFeature, GenerateRequest, GenerateResponse, Scenario
 from app.services.prompts import PROMPT_VERSION
-from app.services.vocabulary import ALLOWED_BY_PHASE, parse_step
+from app.services.vocabulary import ALLOWED_BY_PHASE, normalize_step, parse_step
 MAX_ATTEMPTS = 2
 
 KINDS = ("positive", "negative", "edge")
@@ -126,7 +126,7 @@ class ScenarioGenerator:
         current: list | None = None
         phase = ""
         for step in node.get("steps", []):
-            text = (step.get("text") or "").strip()
+            text = normalize_step((step.get("text") or "").strip())
             if not text:
                 raise InvalidModelOutput(f"Empty step in scenario: {name}")
             ktype = step.get("keywordType", "")
