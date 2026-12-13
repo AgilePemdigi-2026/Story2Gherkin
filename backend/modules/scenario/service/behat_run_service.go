@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -267,6 +268,10 @@ var behatStepPatterns = []struct {
 	{"open", regexp.MustCompile(`^I open "([^"]+)"$`)},
 	{"fill", regexp.MustCompile(`^I fill "([^"]+)" with "([^"]*)"$`)},
 	{"click", regexp.MustCompile(`^I click "([^"]+)"$`)},
+	// Mink style: the option comes first, the dropdown label second.
+	{"select", regexp.MustCompile(`^I select "([^"]+)" from "([^"]+)"$`)},
+	{"check", regexp.MustCompile(`^I check "([^"]+)"$`)},
+	{"uncheck", regexp.MustCompile(`^I uncheck "([^"]+)"$`)},
 	{"assert_text", regexp.MustCompile(`^I see "([^"]+)"$`)},
 	{"assert_url", regexp.MustCompile(`^the URL contains "([^"]+)"$`)},
 }
@@ -303,6 +308,10 @@ func parseSteps(texts []string, values map[string]string) ([]behatStep, error) {
 				step := behatStep{Text: original, Action: candidate.action, Target: match[1]}
 				if len(match) > 2 {
 					step.Value = match[2]
+				}
+				if candidate.action == "select" {
+					// Keep Target as the element label for every action.
+					step.Target, step.Value = match[2], match[1]
 				}
 				steps = append(steps, step)
 				matched = true
@@ -481,6 +490,36 @@ func runStep(ctx context.Context, base string, step behatStep) error {
 			chromedp.Click(selector),
 		)
 
+	case "select":
+		selector := selectXPath(step.Target)
+		if err := chromedp.Do(ctx, chromedp.WaitVisible(selector)); err != nil {
+			return err
+		}
+		outcome, err := chromedp.Run(ctx, chromedp.Evaluate[string](selectOptionJS(selector, step.Value)))
+		if err != nil {
+			return err
+		}
+		if outcome != "ok" {
+			return assertionError{fmt.Sprintf("option %q not found in dropdown %q", step.Value, step.Target)}
+		}
+		return nil
+
+	case "check", "uncheck":
+		selector := checkboxXPath(step.Target)
+		want := step.Action == "check"
+		// WaitReady, not WaitVisible: styled checkboxes often hide the real input.
+		if err := chromedp.Do(ctx, chromedp.WaitReady(selector)); err != nil {
+			return err
+		}
+		outcome, err := chromedp.Run(ctx, chromedp.Evaluate[string](setCheckedJS(selector, want)))
+		if err != nil {
+			return err
+		}
+		if outcome != "ok" {
+			return assertionError{fmt.Sprintf("could not %s %q", step.Action, step.Target)}
+		}
+		return nil
+
 	case "assert_text", "assert_url":
 		read := chromedp.Text("body")
 		if step.Action == "assert_url" {
@@ -521,14 +560,27 @@ const asciiLower = "abcdefghijklmnopqrstuvwxyz"
 
 var labelPrefixes = []string{
 	"tombol ", "kolom ", "field ", "button ", "input ", "link ", "tautan ", "menu ",
+	"dropdown ", "checkbox ", "select ", "pilihan ", "centang ",
 }
 
-// cleanLabel drops common UI prefixes so "Tombol Masuk" matches the text "Masuk".
+var labelSuffixes = []string{
+	" field", " button", " input", " link", " menu", " dropdown", " checkbox", " select",
+}
+
+// cleanLabel drops common UI prefixes and suffixes so "Tombol Masuk" matches
+// the text "Masuk" and "Gender dropdown" matches a select named "gender".
 func cleanLabel(label string) string {
 	lower := strings.ToLower(label)
 	for _, prefix := range labelPrefixes {
-		if strings.HasPrefix(lower, prefix) {
-			return strings.TrimSpace(label[len(prefix):])
+		if strings.HasPrefix(lower, prefix) && len(strings.TrimSpace(label[len(prefix):])) > 0 {
+			label = strings.TrimSpace(label[len(prefix):])
+			lower = strings.ToLower(label)
+			break
+		}
+	}
+	for _, suffix := range labelSuffixes {
+		if strings.HasSuffix(lower, suffix) && len(strings.TrimSpace(label[:len(label)-len(suffix)])) > 0 {
+			return strings.TrimSpace(label[:len(label)-len(suffix)])
 		}
 	}
 	return label
@@ -538,15 +590,73 @@ func lowerContains(expr, value string) string {
 	return fmt.Sprintf("contains(translate(%s,%q,%q),%q)", expr, asciiUpper, asciiLower, strings.ToLower(value))
 }
 
-func inputXPath(label string) string {
-	value := cleanLabel(label)
-	return "//input[" + strings.Join([]string{
+// fieldPredicate matches a form control by placeholder, name, id, aria-label
+// or the text of a <label for="...">.
+func fieldPredicate(value string) string {
+	return strings.Join([]string{
 		lowerContains("@placeholder", value),
 		lowerContains("@name", value),
 		lowerContains("@id", value),
 		lowerContains("@aria-label", value),
 		fmt.Sprintf("@id = //label[%s]/@for", lowerContains(".", value)),
-	}, " or ") + "]"
+	}, " or ")
+}
+
+func inputXPath(label string) string {
+	return "//input[" + fieldPredicate(cleanLabel(label)) + "]"
+}
+
+func selectXPath(label string) string {
+	return "//select[" + fieldPredicate(cleanLabel(label)) + "]"
+}
+
+// checkboxXPath finds a checkbox or radio by its attributes or label, a
+// checkbox wrapped in its <label>, or a custom role="checkbox" element.
+func checkboxXPath(label string) string {
+	value := cleanLabel(label)
+	box := "(@type='checkbox' or @type='radio')"
+	return "//input[" + box + " and (" + fieldPredicate(value) + ")]" +
+		" | //label[" + lowerContains(".", value) + "]//input[" + box + "]" +
+		" | //*[@role='checkbox' and (" + lowerContains(".", value) + " or " + lowerContains("@aria-label", value) + ")]"
+}
+
+// jsString encodes a Go string as a JavaScript string literal.
+func jsString(s string) string {
+	encoded, _ := json.Marshal(s)
+	return string(encoded)
+}
+
+const jsFindByXPath = `document.evaluate(%s, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue`
+
+// selectOptionJS picks the option whose text or value matches, then fires
+// input and change events so framework-controlled selects see the change.
+func selectOptionJS(xpath, option string) string {
+	return fmt.Sprintf(`(() => {
+  const el = `+jsFindByXPath+`;
+  if (!el || !el.options) return "missing";
+  const want = %s.trim().toLowerCase();
+  const options = Array.from(el.options);
+  const text = (o) => o.text.trim().toLowerCase();
+  const match = options.find((o) => text(o) === want || o.value.toLowerCase() === want)
+    || options.find((o) => text(o).includes(want));
+  if (!match) return "no-option";
+  Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(el, match.value);
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+  el.dispatchEvent(new Event("change", { bubbles: true }));
+  return "ok";
+})()`, jsString(xpath), jsString(option))
+}
+
+// setCheckedJS clicks the checkbox only when its state differs from want,
+// so checking an already checked box leaves it checked.
+func setCheckedJS(xpath string, want bool) string {
+	return fmt.Sprintf(`(() => {
+  const el = `+jsFindByXPath+`;
+  if (!el) return "missing";
+  const state = () => ("checked" in el) ? el.checked : el.getAttribute("aria-checked") === "true";
+  if (state() !== %t) el.click();
+  return state() === %t ? "ok" : "unchanged";
+})()`, jsString(xpath), want, want)
 }
 
 func clickXPath(label string) string {

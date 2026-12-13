@@ -78,6 +78,24 @@ func TestParseSteps(t *testing.T) {
 		t.Errorf("original text must be preserved, got %q", steps[1].Text)
 	}
 
+	formSteps, err := parseSteps([]string{
+		`I select "<gender>" from "Gender dropdown"`,
+		`I check "Terms checkbox"`,
+		`I uncheck "Newsletter"`,
+	}, map[string]string{"gender": "Female"})
+	if err != nil {
+		t.Fatalf("parseSteps() error = %v", err)
+	}
+	if s := formSteps[0]; s.Action != "select" || s.Target != "Gender dropdown" || s.Value != "Female" {
+		t.Errorf("select step = %+v; want target = dropdown label, value = option", s)
+	}
+	if s := formSteps[1]; s.Action != "check" || s.Target != "Terms checkbox" {
+		t.Errorf("check step = %+v", s)
+	}
+	if s := formSteps[2]; s.Action != "uncheck" || s.Target != "Newsletter" {
+		t.Errorf("uncheck step = %+v", s)
+	}
+
 	if _, err := parseSteps([]string{`I do something else`}, nil); err == nil {
 		t.Error("unsupported step should fail")
 	}
@@ -88,9 +106,14 @@ func TestParseSteps(t *testing.T) {
 
 func TestCleanLabel(t *testing.T) {
 	cases := map[string]string{
-		"Tombol Masuk": "Masuk",
-		"Kolom Email":  "Email",
-		"Email":        "Email",
+		"Tombol Masuk":         "Masuk",
+		"Kolom Email":          "Email",
+		"Email":                "Email",
+		"Gender dropdown":      "Gender",
+		"Terms checkbox":       "Terms",
+		"Register button":      "Register",
+		"Tombol Simpan button": "Simpan",
+		"Button":               "Button",
 	}
 	for input, want := range cases {
 		if got := cleanLabel(input); got != want {
