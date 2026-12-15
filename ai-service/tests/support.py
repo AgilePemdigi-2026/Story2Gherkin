@@ -30,16 +30,16 @@ def gherkin_output():
         "\n"
         "  @positive @gui-1 @gui-2\n"
         "  Scenario: Valid credentials\n"
-        "    Given the user is on the login page\n"
-        "    When the user enters a valid password in the Password field\n"
-        "    And the user clicks the Login button\n"
-        "    Then the dashboard is shown\n"
+        "    Given I open \"/login\"\n"
+        "    When I fill \"Password field\" with \"<password>\"\n"
+        "    And I click \"Login button\"\n"
+        "    Then I see \"Dashboard\"\n"
         "\n"
         "  @negative @gui-2\n"
         "  Scenario: Incorrect password\n"
-        "    Given the user is on the login page\n"
-        "    When the user enters a wrong password in the Password field\n"
-        "    Then an error message is shown\n"
+        "    Given I open \"/login\"\n"
+        "    When I fill \"Password field\" with \"<wrong_password>\"\n"
+        "    Then I see \"Incorrect password\"\n"
     )
 
 
@@ -50,18 +50,18 @@ def generated_feature_payload():
         "scenarios": [
             {
                 "name": "Valid credentials", "kind": "positive", "gui_element_ids": [1, 2],
-                "given": ["the user is on the login page"],
+                "given": ["I open \"/login\""],
                 "when": [
-                    "the user enters a valid password in the Password field",
-                    "the user clicks the Login button",
+                    "I fill \"Password field\" with \"<password>\"",
+                    "I click \"Login button\"",
                 ],
-                "then": ["the dashboard is shown"],
+                "then": ["I see \"Dashboard\""],
             },
             {
                 "name": "Incorrect password", "kind": "negative", "gui_element_ids": [2],
-                "given": ["the user is on the login page"],
-                "when": ["the user enters a wrong password in the Password field"],
-                "then": ["an error message is shown"],
+                "given": ["I open \"/login\""],
+                "when": ["I fill \"Password field\" with \"<wrong_password>\""],
+                "then": ["I see \"Incorrect password\""],
             },
         ],
         "warnings": [],

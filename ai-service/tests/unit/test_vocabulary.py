@@ -11,6 +11,7 @@ def test_select_with_alias_is_rewritten():
 def test_accepts_supported_steps():
     assert parse_step('I open "/login"') == ("open", ("/login",))
     assert parse_step('I fill "Email" with "<email>"') == ("fill", ("Email", "<email>"))
+    assert parse_step('I press Enter in "Name"') == ("press_enter", ("Name",))
     assert parse_step('I click "Masuk"') == ("click", ("Masuk",))
     assert parse_step('I see "Dashboard"') == ("assert_text", ("Dashboard",))
     assert parse_step('the URL contains "/dashboard"') == ("assert_url", ("/dashboard",))
@@ -33,5 +34,5 @@ def test_rejects_free_form_steps():
 
 def test_phase_rules():
     assert ALLOWED_BY_PHASE["given"] == {"open"}
-    assert ALLOWED_BY_PHASE["when"] == {"fill", "click", "select", "check", "uncheck"}
+    assert ALLOWED_BY_PHASE["when"] == {"open", "fill", "click", "press_enter", "select", "check", "uncheck"}
     assert ALLOWED_BY_PHASE["then"] == {"assert_text", "assert_url"}

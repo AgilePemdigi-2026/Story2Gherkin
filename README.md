@@ -462,11 +462,24 @@ Pola step yang didukung:
 | --- | --- |
 | `I open "/login"` | Membuka path pada `base_url` |
 | `I fill "Email" with "<email>"` | Mengisi input berdasarkan placeholder, name, id, aria-label, atau label |
-| `I click "Masuk"` | Mengklik tombol, tautan, atau elemen `role="button"` berdasarkan teksnya |
+| `I press Enter in "Collection Name"` | Memfokuskan input yang dituju dan menekan Enter |
+| `I click "Masuk"` | Memilih tombol atau tautan yang terlihat dan aktif berdasarkan teks, nilai tombol input, atau `aria-label` |
 | `I select "Female" from "Gender"` | Memilih opsi (berdasarkan teks atau value) pada `<select>` native; mencari select seperti `I fill` |
 | `I check "Terms"` / `I uncheck "Newsletter"` | Mencentang atau melepas checkbox/radio, termasuk yang dibungkus `<label>` atau ber-`role="checkbox"` |
 | `I see "Dashboard"` | Menunggu teks muncul di halaman |
 | `the URL contains "/dashboard"` | Menunggu URL memuat teks tersebut |
+
+Runner mengutamakan kecocokan label penuh. Untuk dua label yang sama, tombol submit
+di formulir mendapat prioritas atas tautan navigasi. Jika beberapa elemen masih sama
+kuat, langkah berhenti dengan `ERROR` dan pesan `ambiguous click`. Gunakan label yang
+lebih spesifik. Hasil klik menampilkan jenis elemen, misalnya `clicked <button>`.
+Assertion URL tetap mencocokkan substring lengkap. Pesan hasil menghilangkan informasi
+pengguna di URL, query, dan fragmen kompleks. Path dan anchor sederhana tetap terlihat.
+
+Generator mempertahankan urutan siklus `When` dan `Then`, termasuk `When I open` setelah
+login. Gunakan teks `gherkin` untuk eksekusi. Array `given`, `when`, dan `then` dalam
+respons dipakai untuk pengelompokan dan cakupan elemen. Batas dokumen Review tetap
+65.536 karakter. Generator meminta koreksi saat hasil terlalu panjang.
 
 Hanya skenario berstatus valid yang dapat dijalankan. Batas waktu 10 detik per langkah dan
 60 detik per run. Langkah setelah kegagalan ditandai `SKIPPED`.

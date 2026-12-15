@@ -9,6 +9,7 @@ import re
 STEP_PATTERNS = (
     ("open", re.compile(r'^I open "([^"]+)"$')),
     ("fill", re.compile(r'^I fill "([^"]+)" with "([^"]*)"$')),
+    ("press_enter", re.compile(r'^I press Enter in "([^"]+)"$')),
     ("click", re.compile(r'^I click "([^"]+)"$')),
     # Dropdown (<select>): option first, then the dropdown label (Mink style).
     ("select", re.compile(r'^I select "([^"]+)" from "([^"]+)"$')),
@@ -20,7 +21,7 @@ STEP_PATTERNS = (
 
 ALLOWED_BY_PHASE = {
     "given": {"open"},
-    "when": {"fill", "click", "select", "check", "uncheck"},
+    "when": {"open", "fill", "click", "press_enter", "select", "check", "uncheck"},
     "then": {"assert_text", "assert_url"},
 }
 

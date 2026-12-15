@@ -65,7 +65,7 @@ def test_feature_payload_is_valid_and_warnings_default_to_empty():
     ("gui_element_ids", []), ("gui_element_ids", [0]), ("gui_element_ids", [31]),
     ("gui_element_ids", [True]), ("gui_element_ids", ["1"]),
     ("given", []), ("when", []), ("then", []),
-    ("given", ["step"] * 6), ("when", ["x" * 501]), ("then", ["a\nScenario: injected"]),
+    ("given", ["step"] * 5 + [""]), ("when", ["x" * 501]), ("then", ["a\nScenario: injected"]),
     ("extra", "unexpected field"),
 ])
 def test_invalid_scenario_structure(field, value):
