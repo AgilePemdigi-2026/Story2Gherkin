@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -100,5 +101,96 @@ func TestExecuteStepsFailsOnMissingDropdownOption(t *testing.T) {
 	results, _ := executeSteps(t.Context(), server.URL, steps, nil)
 	if got := results[1].Status; got != "FAIL" {
 		t.Fatalf("missing option status = %s (%s); want FAIL", got, results[1].Message)
+	}
+}
+
+func TestExecuteStepsClicksIconButtonByAriaLabel(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		io.WriteString(w, `<button aria-label="Buka detail PDB" disabled
+			onclick="history.pushState(null, '', '/indikator/pdb?tanggal=2026-09-30')"></button>
+			<script>setTimeout(() => document.querySelector('button').disabled = false, 350)</script>`)
+	}))
+	defer server.Close()
+
+	steps, err := parseSteps([]string{
+		`I open "/"`,
+		`I click "Buka detail PDB"`,
+		`the URL contains "/indikator/pdb"`,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, message := executeSteps(t.Context(), server.URL, steps, nil)
+	if len(results) != len(steps) || overallStatus(results) != "PASS" {
+		t.Fatalf("icon button navigation: %+v (%s)", results, message)
+	}
+}
+
+func TestExecuteStepsChoosesLoginSubmitAndReportsNavigation(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		io.WriteString(w, `<a href="/login">Sign in</a>
+			<button hidden>Sign in</button>
+			<form onsubmit="event.preventDefault(); history.pushState(null, '', '/dashboard?token=secret#access_token=hidden')">
+				<input name="password" type="password"><button type="submit">Sign in →</button>
+			</form>`)
+	}))
+	defer server.Close()
+	steps, err := parseSteps([]string{
+		`I open "/login"`,
+		`I fill "Password" with "<password>"`,
+		`I click "Sign in"`,
+		`the URL contains "/dashboard"`,
+	}, map[string]string{"password": "sensitive"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, _ := executeSteps(t.Context(), server.URL, steps, nil)
+	if overallStatus(results) != "PASS" || !strings.Contains(results[2].Message, "button") ||
+		!strings.Contains(results[3].Message, "/dashboard") {
+		t.Fatalf("login results: %+v", results)
+	}
+	for _, r := range results {
+		for _, secret := range []string{"secret", "hidden", "sensitive"} {
+			if strings.Contains(r.Message, secret) {
+				t.Fatal("leaked sensitive data in diagnostics")
+			}
+		}
+	}
+}
+
+func TestExecuteStepsRejectsAmbiguousClick(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		io.WriteString(w, `<button>Save</button><button>Save</button>`)
+	}))
+	defer server.Close()
+	steps, err := parseSteps([]string{`I open "/"`, `I click "Save"`, `I see "Saved"`}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, msg := executeSteps(t.Context(), server.URL, steps, nil)
+	if results[1].Status != "ERROR" || !strings.Contains(msg, "ambiguous") || results[2].Status != "SKIPPED" {
+		t.Fatalf("ambiguous click: %+v", results)
+	}
+}
+
+func TestExecuteStepsPressEnterInField(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		io.WriteString(w, `<label for="name">Collection Name</label>
+			<input id="name" onkeydown="if(event.key==='Enter') document.body.innerText='Saved '+this.value">
+			<input name="Other">`)
+	}))
+	defer server.Close()
+	steps, err := parseSteps([]string{`I open "/"`, `I fill "Collection Name" with "Checkout"`,
+		`I fill "Other" with "x"`, `I press Enter in "Collection Name"`, `I see "Saved Checkout"`}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, msg := executeSteps(t.Context(), server.URL, steps, nil)
+	if overallStatus(results) != "PASS" {
+		t.Fatalf("Enter: %+v (%s)", results, msg)
 	}
 }

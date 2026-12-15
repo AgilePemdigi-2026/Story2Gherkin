@@ -32,6 +32,19 @@ func TestNormalizeBaseURL(t *testing.T) {
 	}
 }
 
+func TestDiagnosticURL(t *testing.T) {
+	for raw, want := range map[string]string{
+		"https://user:pass@example.com/home?token=secret#economic-trend": "https://example.com/home#economic-trend",
+		"https://example.com/login#access_token=private":                 "https://example.com/login",
+		"data:text/plain,private":                                        "(unavailable)",
+		"":                                                               "(unavailable)",
+	} {
+		if got := diagnosticURL(raw); got != want {
+			t.Errorf("diagnosticURL(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}
+
 func TestParseFeature(t *testing.T) {
 	gherkin := `Feature: Login
 
@@ -82,6 +95,7 @@ func TestParseSteps(t *testing.T) {
 		`I select "<gender>" from "Gender dropdown"`,
 		`I check "Terms checkbox"`,
 		`I uncheck "Newsletter"`,
+		`I press Enter in "Collection Name"`,
 	}, map[string]string{"gender": "Female"})
 	if err != nil {
 		t.Fatalf("parseSteps() error = %v", err)
@@ -94,6 +108,10 @@ func TestParseSteps(t *testing.T) {
 	}
 	if s := formSteps[2]; s.Action != "uncheck" || s.Target != "Newsletter" {
 		t.Errorf("uncheck step = %+v", s)
+	}
+
+	if s := formSteps[3]; s.Action != "press_enter" || s.Target != "Collection Name" {
+		t.Errorf("press enter step = %+v", s)
 	}
 
 	if _, err := parseSteps([]string{`I do something else`}, nil); err == nil {

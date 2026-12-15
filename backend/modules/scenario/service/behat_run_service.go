@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/chromedp/chromedp"
+	"github.com/chromedp/chromedp/kb"
 	"github.com/google/uuid"
 	"github.com/story2gherkin/database/entities"
 	"github.com/story2gherkin/modules/scenario/dto"
@@ -267,6 +268,7 @@ var behatStepPatterns = []struct {
 }{
 	{"open", regexp.MustCompile(`^I open "([^"]+)"$`)},
 	{"fill", regexp.MustCompile(`^I fill "([^"]+)" with "([^"]*)"$`)},
+	{"press_enter", regexp.MustCompile(`^I press Enter in "([^"]+)"$`)},
 	{"click", regexp.MustCompile(`^I click "([^"]+)"$`)},
 	// Mink style: the option comes first, the dropdown label second.
 	{"select", regexp.MustCompile(`^I select "([^"]+)" from "([^"]+)"$`)},
@@ -408,7 +410,7 @@ func executeSteps(
 		result := entities.BehatStepResult{Index: index + 1, Text: step.Text, Status: "PASS"}
 		if err == nil {
 			stepCtx, cancelStep := context.WithTimeout(browserCtx, behatStepTimeout)
-			err = runStep(stepCtx, base, step)
+			err = runStep(stepCtx, base, step, &result.Message)
 			cancelStep()
 		}
 
@@ -467,7 +469,7 @@ func openURL(base, path string) (string, error) {
 	return target.String(), nil
 }
 
-func runStep(ctx context.Context, base string, step behatStep) error {
+func runStep(ctx context.Context, base string, step behatStep, message *string) error {
 	switch step.Action {
 	case "open":
 		target, err := openURL(base, step.Target)
@@ -476,19 +478,37 @@ func runStep(ctx context.Context, base string, step behatStep) error {
 		}
 		return chromedp.Do(ctx, chromedp.Navigate(target))
 
-	case "fill":
+	case "fill", "press_enter":
 		selector := inputXPath(step.Target)
+		keys := step.Value
+		if step.Action == "press_enter" {
+			keys = kb.Enter
+		}
 		return chromedp.Do(ctx,
 			chromedp.WaitVisible(selector),
-			chromedp.SendKeys(selector, step.Value),
+			chromedp.SendKeys(selector, keys),
 		)
 
 	case "click":
-		selector := clickXPath(step.Target)
-		return chromedp.Do(ctx,
-			chromedp.WaitVisible(selector),
-			chromedp.Click(selector),
-		)
+		nodes, err := chromedp.Run(ctx, chromedp.Nodes(clickTargets(step.Target)))
+		if errors.Is(err, context.DeadlineExceeded) {
+			return errors.New("no visible, enabled click target before timeout")
+		}
+		if err != nil {
+			return err
+		}
+		if len(nodes) != 1 {
+			return fmt.Errorf("ambiguous click: %d matching controls, use a more specific label", len(nodes))
+		}
+		node := nodes[0]
+		node.RLock()
+		tag := strings.ToLower(node.NodeName)
+		node.RUnlock()
+		if err := chromedp.Do(ctx, chromedp.MouseClickNode(node)); err != nil {
+			return fmt.Errorf("click <%s>: %w", tag, err)
+		}
+		*message = "clicked <" + tag + ">"
+		return nil
 
 	case "select":
 		selector := selectXPath(step.Target)
@@ -533,6 +553,9 @@ func runStep(ctx context.Context, base string, step behatStep) error {
 			if err == nil {
 				last = value
 				if strings.Contains(value, step.Target) {
+					if step.Action == "assert_url" {
+						*message = "URL " + diagnosticURL(value)
+					}
 					return nil
 				}
 			} else if !errors.Is(err, context.DeadlineExceeded) {
@@ -544,7 +567,7 @@ func runStep(ctx context.Context, base string, step behatStep) error {
 					return ctx.Err()
 				}
 				if step.Action == "assert_url" {
-					return assertionError{fmt.Sprintf("url %q does not contain %q before timeout", last, step.Target)}
+					return assertionError{fmt.Sprintf("URL %q did not match before timeout", diagnosticURL(last))}
 				}
 				return assertionError{fmt.Sprintf("text %q not found on the page before timeout", step.Target)}
 			case <-ticker.C:
@@ -659,9 +682,49 @@ func setCheckedJS(xpath string, want bool) string {
 })()`, jsString(xpath), want, want)
 }
 
-func clickXPath(label string) string {
-	value := cleanLabel(label)
-	text := lowerContains(".", value)
-	return "//button[" + text + "] | //a[" + text + "] | //input[" +
-		lowerContains("@value", value) + "] | //*[@role='button' and " + text + "]"
+// Compare the full browser URL, but never persist credentials, query strings or
+// parameterized fragments in the diagnostic. Keep simple in-page anchors.
+var pageAnchor = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_-]{0,63}$`)
+
+func diagnosticURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return "(unavailable)"
+	}
+	u.User, u.RawQuery, u.ForceQuery = nil, "", false
+	if !pageAnchor.MatchString(u.Fragment) {
+		u.Fragment, u.RawFragment = "", ""
+	}
+	return u.String()
+}
+
+// Return the best visible matches together so a tie never falls back to DOM order.
+// chromedp retries an empty result until the step deadline.
+func clickTargets(label string) chromedp.JSPath {
+	return chromedp.JSPath(fmt.Sprintf(`(() => {
+  const normalize = s => (s || "").trim().replace(/\s+/g, " ").toLowerCase();
+  const raw = normalize(%s);
+  const want = normalize(%s);
+  let best = 0, matches = [];
+  for (const el of document.querySelectorAll('button,a,input[type=submit],input[type=button],input[type=reset],[role=button]')) {
+    if (el.matches(':disabled') || el.closest('[inert],[aria-disabled="true"]') ||
+        !el.getClientRects().length || getComputedStyle(el).visibility !== "visible") continue;
+    const names = [el.getAttribute("aria-label"), el.tagName === "INPUT" ? el.value : el.innerText].map(normalize);
+    let score = 0;
+    for (const name of names) {
+      if (!name || !want) continue;
+      // A decorative arrow does not change a button's action.
+      const plain = name.replace(/\s*[→↗]$/, "");
+      if (name === raw || plain === raw) score = 3;
+      else if (name === want || plain === want) score = Math.max(score, 2);
+      else if (name.includes(want)) score = Math.max(score, 1);
+    }
+    if (!score) continue;
+    // A form submit beats an equally named navigation link.
+    score = score * 2 + (el.form && el.type === "submit" ? 1 : 0);
+    if (score > best) { best = score; matches = []; }
+    if (score === best) matches.push(el);
+  }
+  return matches;
+})()`, jsString(label), jsString(cleanLabel(label))))
 }

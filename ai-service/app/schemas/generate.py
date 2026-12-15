@@ -1,6 +1,6 @@
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StringConstraints
 
 Line = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500, pattern=r"^[^\r\n]+$")]
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200, pattern=r"^[^\r\n]+$")]
@@ -23,9 +23,11 @@ class Scenario(StrictModel):
     name: Title
     kind: Literal["positive", "negative", "edge"]
     gui_element_ids: list[GuiElementID] = Field(min_length=1, max_length=30)
-    given: list[Line] = Field(min_length=1, max_length=5)
-    when: list[Line] = Field(min_length=1, max_length=5)
-    then: list[Line] = Field(min_length=1, max_length=5)
+    given: list[Line] = Field(min_length=1)
+    when: list[Line] = Field(min_length=1)
+    then: list[Line] = Field(min_length=1)
+    # The API groups steps for coverage. The executable Gherkin retains their original order.
+    _ordered_steps: list[tuple[str, str]] = PrivateAttr(default_factory=list)
 
 
 class GeneratedFeature(StrictModel):

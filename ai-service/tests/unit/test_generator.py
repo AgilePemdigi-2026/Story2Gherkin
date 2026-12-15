@@ -42,7 +42,7 @@ def feature(*scenarios, name="User login"):
     return f"Feature: {name}\n\n" + "\n".join(scenarios)
 
 
-def scenario(name, tags="@positive @gui-1", steps=("Given a page", "When the user acts", "Then a result is shown")):
+def scenario(name, tags="@positive @gui-1", steps=('Given I open "/"', 'When I click "Login"', 'Then I see "Dashboard"')):
     lines = [f"  {tags}"] if tags else []
     lines.append(f"  Scenario: {name}")
     lines.extend(f"    {step}" for step in steps)
@@ -106,16 +106,44 @@ def test_gui_tags_are_deduplicated_and_sorted():
 
 
 def test_gui_ids_fall_back_to_element_names_in_steps():
-    steps = ("Given the login page is open", "When the user clicks the LOGIN BUTTON", "Then the dashboard is shown")
+    steps = ('Given I open "/login"', 'When I click "LOGIN BUTTON"', 'Then I see "Dashboard"')
     text = feature(scenario("No gui tag", tags="@positive", steps=steps))
     assert generate(FakeModel(text)).feature.scenarios[0].gui_element_ids == [1]
 
 
-def test_steps_are_capped_at_five_per_keyword():
-    steps = [f"Given precondition {i}" for i in range(7)] + ["When the user acts", "Then a result is shown"]
-    text = feature(scenario("Long setup", steps=steps))
-    given = generate(FakeModel(text)).feature.scenarios[0].given
-    assert given == [f"precondition {i}" for i in range(5)]
+def test_repeated_actions_and_assertions_keep_order_without_truncation():
+    steps = [
+        'Given I open "/login"',
+        'When I fill "Email" with "<email>"',
+        'And I fill "Password" with "<password>"',
+        'And I click "Sign in"',
+        'Then the URL contains "/console"',
+        'When I click "Options"',
+        'And I click "Rename"',
+        'And I fill "Collection Name" with "Checkout"',
+        'And I press Enter in "Collection Name"',
+        'Then I see "Checkout"',
+    ]
+    response = generate(FakeModel(feature(scenario("Rename", steps=steps))))
+    assert [line.strip() for line in response.gherkin.splitlines()[3:]] == steps
+    assert len(response.feature.scenarios[0].when) == 7
+
+
+def test_navigation_after_login_keeps_the_login_check_first():
+    steps = [
+        'Given I open "/login"', 'When I click "Sign in"',
+        'Then the URL contains "/dashboard"', 'When I open "/bug-reports?scope=my"',
+        'Then I see "My Bug Reports"',
+    ]
+    response = generate(FakeModel(feature(scenario("History", steps=steps))))
+    assert [line.strip() for line in response.gherkin.splitlines()[3:]] == steps
+
+
+def test_intermediate_check_survives_rendering():
+    steps = ['Given I open "/"', 'When I click "Go"', 'Then I see "Ready"',
+             'When I click "Save"', 'Then I see "Saved"']
+    response = generate(FakeModel(feature(scenario("Save", steps=steps))))
+    assert [line.strip() for line in response.gherkin.splitlines()[3:]] == steps
 
 
 @pytest.mark.parametrize("text,message", [
@@ -125,7 +153,7 @@ def test_steps_are_capped_at_five_per_keyword():
     (feature(*(scenario(f"Scenario {i}") for i in range(7))), "Too many scenarios"),
     ("Feature: Empty\n", "No scenarios found"),
     (feature(scenario("", tags="@gui-1")), "Empty scenario name"),
-    (feature(scenario("No outcome", steps=("Given a page", "When the user acts"))), "missing Given/When/Then"),
+    (feature(scenario("No outcome", steps=('Given I open "/"', 'When I click "Login"'))), "missing Given/When/Then"),
     (feature(scenario("Starts with And", steps=("And a page", "When the user acts", "Then done"))),
      "First step must be Given"),
 ])
@@ -138,6 +166,15 @@ def test_invalid_model_output_is_retried_with_feedback_then_rejected(text, messa
     assert message in model.feedback[1]
 
 
+def test_oversized_feature_is_retried_instead_of_truncated():
+    steps = ['Given I open "/"', 'When I click "Go"', 'Then I see "Ready"']
+    steps.extend(['And I see "' + "x" * 480 + '"'] * 135)
+    model = FakeModel(feature(scenario("Long feature", steps=steps)), gherkin_output())
+    response = generate(model)
+    assert "65536" in model.feedback[1]
+    assert response.feature.model_dump() == generated_feature_payload()
+
+
 def test_feedback_retry_recovers_with_corrected_output():
     model = FakeModel(feature(scenario("Unknown element", tags="@gui-9")), gherkin_output())
     response = generate(model)
@@ -147,7 +184,7 @@ def test_feedback_retry_recovers_with_corrected_output():
 
 
 def test_schema_violation_is_fed_back_to_the_model():
-    too_long = ("Given a page", "When the user " + "x" * 500, "Then a result is shown")
+    too_long = ('Given I open "/"', 'When I click "' + "x" * 500 + '"', 'Then I see "Dashboard"')
     model = FakeModel(feature(scenario("Long step", steps=too_long)), gherkin_output())
     generate(model)
     assert model.feedback[1].startswith("Invalid generated fields")
@@ -191,9 +228,9 @@ def test_renderer_uses_and_for_additional_steps():
     first["given"].append("the login page is open")
     first["then"].append("the user name is visible")
     text = render_gherkin(GeneratedFeature.model_validate(data))
-    assert "    Given the user is on the login page\n    And the login page is open\n" in text
-    assert "    When the user enters a valid password in the Password field\n    And the user clicks" in text
-    assert "    Then the dashboard is shown\n    And the user name is visible\n" in text
+    assert "    Given I open \"/login\"\n    And the login page is open\n" in text
+    assert "    When I fill \"Password field\" with \"<password>\"\n    And I click" in text
+    assert "    Then I see \"Dashboard\"\n    And the user name is visible\n" in text
     assert text.endswith("\n")
     assert len(Parser().parse(text)["feature"]["children"]) == 2
 

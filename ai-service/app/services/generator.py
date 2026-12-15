@@ -40,6 +40,9 @@ def render_gherkin(feature: GeneratedFeature) -> str:
     lines = [f"Feature: {feature.feature_name}"]
     for scenario in feature.scenarios:
         lines.extend(["", f"  Scenario: {scenario.name}"])
+        if scenario._ordered_steps:
+            lines.extend(f"    {keyword} {text}" for keyword, text in scenario._ordered_steps)
+            continue
         for keyword, steps in (("Given", scenario.given), ("When", scenario.when), ("Then", scenario.then)):
             lines.extend(
                 f"    {keyword if index == 0 else 'And'} {step}"
@@ -57,12 +60,11 @@ class ScenarioGenerator:
     async def generate(self, request: GenerateRequest) -> GenerateResponse:
         started = time.monotonic()
         try:
-            feature = await asyncio.wait_for(
+            feature, gherkin = await asyncio.wait_for(
                 self._generate_with_feedback(request), timeout=self.timeout_seconds
             )
         except asyncio.TimeoutError as exc:
             raise TimeoutError("Scenario generation timed out") from exc
-        gherkin = render_gherkin(feature)
         return GenerateResponse(
             feature=feature,
             gherkin=gherkin,
@@ -71,12 +73,16 @@ class ScenarioGenerator:
             duration_ms=int((time.monotonic() - started) * 1000),
         )
 
-    async def _generate_with_feedback(self, request: GenerateRequest) -> GeneratedFeature:
+    async def _generate_with_feedback(self, request: GenerateRequest) -> tuple[GeneratedFeature, str]:
         feedback: str | None = None
         for _ in range(MAX_ATTEMPTS):
             try:
                 text = await self.client.generate(request, feedback)
-                return self._build(text, request)
+                feature = self._build(text, request)
+                gherkin = render_gherkin(feature)
+                if len(gherkin) > 65536:
+                    raise InvalidModelOutput("Feature exceeds the review limit of 65536 characters")
+                return feature, gherkin
             except InvalidModelOutput as exc:
                 feedback = str(exc) or "Invalid output"
                 continue
@@ -122,22 +128,24 @@ class ScenarioGenerator:
             ids = self._detect_ids(node.get("steps", []), request.gui_elements)
         if not ids:
             raise InvalidModelOutput(f"Scenario has no GUI element reference: {name}")
-        given, when, then = [], [], []
-        current: list | None = None
+        groups = {"given": [], "when": [], "then": []}
+        ordered_steps = []
         phase = ""
         for step in node.get("steps", []):
             text = normalize_step((step.get("text") or "").strip())
             if not text:
                 raise InvalidModelOutput(f"Empty step in scenario: {name}")
-            ktype = step.get("keywordType", "")
-            if ktype == "Context":
-                current, phase = given, "given"
-            elif ktype == "Action":
-                current, phase = when, "when"
-            elif ktype == "Outcome":
-                current, phase = then, "then"
-            elif current is None:
+            keyword = step["keyword"].strip()
+            if not phase and keyword != "Given":
                 raise InvalidModelOutput(f"First step must be Given in scenario: {name}")
+            if keyword == "Given" and phase not in ("", "given"):
+                raise InvalidModelOutput(f"Given must precede actions in scenario: {name}")
+            if keyword == "Then" and phase == "given":
+                raise InvalidModelOutput(f"Then must follow When in scenario: {name}")
+            if keyword not in ("Given", "When", "Then", "And"):
+                raise InvalidModelOutput(f"Unsupported step keyword: {keyword}")
+            if keyword != "And":
+                phase = keyword.lower()
 
             parsed = parse_step(text)
             if parsed is None:
@@ -146,13 +154,13 @@ class ScenarioGenerator:
             if action not in ALLOWED_BY_PHASE[phase]:
                 raise InvalidModelOutput(f'Step "{text}" is not allowed in {phase}')
 
-            current.append(text)
-        if not given or not when or not then:
+            groups[phase].append(text)
+            ordered_steps.append((keyword, text))
+        if not all(groups.values()):
             raise InvalidModelOutput(f"Scenario missing Given/When/Then: {name}")
-        return Scenario(
-            name=name, kind=kind, gui_element_ids=ids,
-            given=given[:5], when=when[:5], then=then[:5],
-        )
+        scenario = Scenario(name=name, kind=kind, gui_element_ids=ids, **groups)
+        scenario._ordered_steps = ordered_steps
+        return scenario
 
     @staticmethod
     def _detect_ids(steps: list, elements: list[str]) -> list[int]:
