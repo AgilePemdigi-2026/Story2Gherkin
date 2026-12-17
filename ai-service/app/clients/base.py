@@ -10,6 +10,11 @@ class ModelUnavailable(Exception):
 class InvalidModelOutput(Exception):
     """Respons model ada tapi tidak bisa dipakai: terpotong, bukan Gherkin valid."""
 
+    def __init__(self, message: str = "", *, reason: str = "invalid_output"):
+        super().__init__(message)
+        # Only use constant reason codes. Messages can contain model or user data.
+        self.reason = reason
+
 
 class ModelClient(Protocol):
     """Port ke LLM: mengembalikan teks Gherkin mentah.

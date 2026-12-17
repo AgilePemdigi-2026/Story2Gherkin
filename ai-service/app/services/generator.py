@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import re
 import time
 
@@ -8,7 +9,11 @@ from pydantic import ValidationError
 from app.clients.base import InvalidModelOutput, ModelClient
 from app.schemas.generate import GeneratedFeature, GenerateRequest, GenerateResponse, Scenario
 from app.services.prompts import PROMPT_VERSION
-from app.services.vocabulary import ALLOWED_BY_PHASE, normalize_step, parse_step
+from app.services.vocabulary import (
+    ALLOWED_BY_PHASE, explicit_visibility_flow, normalize_step, parse_step, requested_paths,
+)
+
+logger = logging.getLogger(__name__)
 MAX_ATTEMPTS = 2
 
 KINDS = ("positive", "negative", "edge")
@@ -25,7 +30,7 @@ def extract_feature_block(text: str) -> str:
         None,
     )
     if start is None:
-        raise InvalidModelOutput("No feature block found")
+        raise InvalidModelOutput("No feature block found", reason="missing_feature")
     for end in range(len(lines), start, -1):
         candidate = "\n".join(lines[start:end]).strip() + "\n"
         try:
@@ -33,7 +38,7 @@ def extract_feature_block(text: str) -> str:
             return candidate
         except Exception:
             continue
-    raise InvalidModelOutput("Invalid Gherkin syntax")
+    raise InvalidModelOutput("Invalid Gherkin syntax", reason="invalid_syntax")
 
 
 def render_gherkin(feature: GeneratedFeature) -> str:
@@ -75,39 +80,45 @@ class ScenarioGenerator:
 
     async def _generate_with_feedback(self, request: GenerateRequest) -> tuple[GeneratedFeature, str]:
         feedback: str | None = None
-        for _ in range(MAX_ATTEMPTS):
+        for attempt in range(1, MAX_ATTEMPTS + 1):
             try:
                 text = await self.client.generate(request, feedback)
                 feature = self._build(text, request)
                 gherkin = render_gherkin(feature)
                 if len(gherkin) > 65536:
-                    raise InvalidModelOutput("Feature exceeds the review limit of 65536 characters")
+                    raise InvalidModelOutput(
+                        "Feature exceeds the review limit of 65536 characters", reason="review_limit"
+                    )
                 return feature, gherkin
             except InvalidModelOutput as exc:
                 feedback = str(exc) or "Invalid output"
-                continue
+                reason = exc.reason
             except ValidationError as exc:
                 feedback = f"Invalid generated fields: {exc.errors()[0]['loc']}"
-                continue
-        raise InvalidModelOutput(feedback or "Invalid model output")
+                reason = "invalid_fields"
+            logger.warning(
+                "Scenario generation rejected attempt=%d/%d reason=%s prompt=%s",
+                attempt, MAX_ATTEMPTS, reason, PROMPT_VERSION,
+            )
+        raise InvalidModelOutput(feedback or "Invalid model output", reason=reason)
 
     def _build(self, text: str, request: GenerateRequest) -> GeneratedFeature:
         gherkin = extract_feature_block(text)
         try:
             document = Parser().parse(gherkin)
         except Exception as exc:
-            raise InvalidModelOutput(f"Invalid Gherkin syntax: {exc}") from exc
+            raise InvalidModelOutput(f"Invalid Gherkin syntax: {exc}", reason="invalid_syntax") from exc
         children = (document.get("feature") or {}).get("children", [])
         if not children:
-            raise InvalidModelOutput("No scenarios found")
+            raise InvalidModelOutput("No scenarios found", reason="missing_scenarios")
         if len(children) > 6:
-            raise InvalidModelOutput("Too many scenarios")
+            raise InvalidModelOutput("Too many scenarios", reason="too_many_scenarios")
         scenarios = [self._build_scenario(ch.get("scenario", {}), request) for ch in children]
         seen = set()
         for sc in scenarios:
             key = sc.name.casefold()
             if key in seen:
-                raise InvalidModelOutput(f"Duplicate scenario name: {sc.name}")
+                raise InvalidModelOutput(f"Duplicate scenario name: {sc.name}", reason="duplicate_scenario")
             seen.add(key)
         return GeneratedFeature(
             feature_name=(document["feature"].get("name") or "").strip(),
@@ -118,46 +129,77 @@ class ScenarioGenerator:
     def _build_scenario(self, node: dict, request: GenerateRequest) -> Scenario:
         name = (node.get("name") or "").strip()
         if not name:
-            raise InvalidModelOutput("Empty scenario name")
+            raise InvalidModelOutput("Empty scenario name", reason="empty_scenario_name")
         tags = [t.get("name", "") for t in node.get("tags", [])]
         kind = next((t[1:] for t in tags if t[1:] in KINDS), "positive")
         ids = sorted({int(m.group(1)) for t in tags if (m := GUI_TAG.match(t))})
         if any(i < 1 or i > len(request.gui_elements) for i in ids):
-            raise InvalidModelOutput(f"Unknown GUI element reference in scenario: {name}")
+            raise InvalidModelOutput(
+                f"Unknown GUI element reference in scenario: {name}", reason="unknown_gui_id"
+            )
         if not ids:
             ids = self._detect_ids(node.get("steps", []), request.gui_elements)
         if not ids:
-            raise InvalidModelOutput(f"Scenario has no GUI element reference: {name}")
+            raise InvalidModelOutput(
+                f"Scenario has no GUI element reference: {name}", reason="missing_gui_reference"
+            )
         groups = {"given": [], "when": [], "then": []}
+        paths = requested_paths(request.user_story, request.free_scenario)
         ordered_steps = []
         phase = ""
         for step in node.get("steps", []):
             text = normalize_step((step.get("text") or "").strip())
             if not text:
-                raise InvalidModelOutput(f"Empty step in scenario: {name}")
+                raise InvalidModelOutput(f"Empty step in scenario: {name}", reason="empty_step")
             keyword = step["keyword"].strip()
             if not phase and keyword != "Given":
-                raise InvalidModelOutput(f"First step must be Given in scenario: {name}")
-            if keyword == "Given" and phase not in ("", "given"):
-                raise InvalidModelOutput(f"Given must precede actions in scenario: {name}")
+                raise InvalidModelOutput(
+                    f"First step must be Given in scenario: {name}", reason="missing_initial_given"
+                )
             if keyword == "Then" and phase == "given":
-                raise InvalidModelOutput(f"Then must follow When in scenario: {name}")
+                raise InvalidModelOutput(
+                    f"Then must follow When in scenario: {name}", reason="then_before_when"
+                )
             if keyword not in ("Given", "When", "Then", "And"):
-                raise InvalidModelOutput(f"Unsupported step keyword: {keyword}")
-            if keyword != "And":
-                phase = keyword.lower()
-
+                raise InvalidModelOutput(f"Unsupported step keyword: {keyword}", reason="unsupported_keyword")
             parsed = parse_step(text)
             if parsed is None:
-                raise InvalidModelOutput(f"Step is not in the supported vocabulary: {text}")
-            action, _ = parsed
+                raise InvalidModelOutput(
+                    f"Step is not in the supported vocabulary: {text}", reason="unsupported_step"
+                )
+            action, arguments = parsed
+            if action == "open" and ordered_steps and arguments[0] not in paths:
+                raise InvalidModelOutput(
+                    "Extra navigation was not requested. Use the specified clicks in order "
+                    "instead of guessing a path or collection ID.",
+                    reason="unrequested_navigation",
+                )
+            # After the first action a known step cannot restart the Given
+            # section. Keep its position and infer only the transition.
+            if keyword in ("Given", "And") and phase in ("when", "then"):
+                target_phase = "then" if action in ALLOWED_BY_PHASE["then"] else "when"
+                keyword = "And" if target_phase == phase else target_phase.title()
+            if keyword != "And":
+                phase = keyword.lower()
             if action not in ALLOWED_BY_PHASE[phase]:
-                raise InvalidModelOutput(f'Step "{text}" is not allowed in {phase}')
+                raise InvalidModelOutput(
+                    f'Step "{text}" is not allowed in {phase}', reason="wrong_step_phase"
+                )
 
             groups[phase].append(text)
             ordered_steps.append((keyword, text))
         if not all(groups.values()):
-            raise InvalidModelOutput(f"Scenario missing Given/When/Then: {name}")
+            raise InvalidModelOutput(f"Scenario missing Given/When/Then: {name}", reason="missing_phase")
+        if flow := explicit_visibility_flow(request.free_scenario):
+            actions, targets = flow
+            expected = sorted(f'I see "{target}"' for target in targets)
+            steps = [text for _, text in ordered_steps]
+            if steps[:len(actions)] != actions or sorted(steps[len(actions):]) != expected:
+                raise InvalidModelOutput(
+                    "Use one phase. Complete all actions first, then check only the requested "
+                    "visible texts once each. Do not add intermediate assertions.",
+                    reason="unexpected_assertions",
+                )
         scenario = Scenario(name=name, kind=kind, gui_element_ids=ids, **groups)
         scenario._ordered_steps = ordered_steps
         return scenario
