@@ -84,11 +84,20 @@ export async function generateScenario(
   }
 
   if (!response.ok || result?.status !== true) {
-    throw new Error(
-      result?.error ||
-      result?.message ||
-      'Failed to generate Gherkin scenarios.'
-    )
+    const detail = result?.error || result?.message
+    if (detail) throw new Error(detail)
+
+    // A gateway may replace the API's JSON with an HTML error page.
+    const ray = response.headers.get('cf-ray')
+    const reference = ray ? ` Cloudflare Ray ID: ${ray}.` : ''
+    if (response.status === 502 || response.status === 504) {
+      const reason = response.status === 502 ? 'Bad Gateway' : 'Gateway Timeout'
+      throw new Error(
+        `Generation failed (HTTP ${response.status} ${reason}).${reference} ` +
+        'Check the server logs for this request.'
+      )
+    }
+    throw new Error(`Failed to generate Gherkin scenarios (HTTP ${response.status}).${reference}`)
   }
 
   if (

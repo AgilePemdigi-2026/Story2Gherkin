@@ -9,6 +9,7 @@ from app.schemas.generate import GeneratedFeature, GenerateRequest
 from app.services import generator as module
 from app.services.generator import MAX_ATTEMPTS, ScenarioGenerator, extract_feature_block, render_gherkin
 from app.services.prompts import FEW_SHOT_ASSISTANT, FEW_SHOT_USER, PROMPT_VERSION
+from app.services.validation import validate_gherkin
 from tests.support import generate_request_payload, generated_feature_payload, gherkin_output
 
 pytestmark = pytest.mark.unit
@@ -135,8 +136,75 @@ def test_navigation_after_login_keeps_the_login_check_first():
         'Then the URL contains "/dashboard"', 'When I open "/bug-reports?scope=my"',
         'Then I see "My Bug Reports"',
     ]
-    response = generate(FakeModel(feature(scenario("History", steps=steps))))
+    request = make_request(free_scenario='Open "/login", sign in, then open "/bug-reports?scope=my".')
+    response = generate(FakeModel(feature(scenario("History", steps=steps))), request)
     assert [line.strip() for line in response.gherkin.splitlines()[3:]] == steps
+
+
+@pytest.mark.parametrize("index", [2, 3, 4, 5, 6, 7, 8, 9])
+def test_late_given_preserves_known_actions_and_checks_in_order(index):
+    steps = [
+        'Given I open "/login"', 'When I click "Sign in"',
+        'Then the URL contains "/console"', 'When I open "/collections"',
+        'Then I see "<collection_name>"', 'When I click "Options for <collection_name>"',
+        'And I click "New Test Case"', 'And I fill "Test Case Name" with "<test_case_name>"',
+        'And I press Enter in "Test Case Name"', 'Then I see "User Story"',
+    ]
+    original = feature(scenario("Successful creation of test case", steps=steps))
+    bad = steps.copy()
+    bad[index] = "Given " + steps[index].split(" ", 1)[1]
+    model = FakeModel(feature(scenario("Successful creation of test case", steps=bad)))
+    request = make_request(gui_elements=["Sign in", "New Test Case", "Test Case Name"],
+                           free_scenario='Open "/login", sign in, then open "/collections".')
+    result = generate(model, request)
+    assert model.feedback == [None]
+    assert result.gherkin == generate(FakeModel(original), request).gherkin
+    assert validate_gherkin(result.gherkin, request.gui_elements).valid
+
+
+def test_late_given_does_not_invent_an_action_for_an_unknown_precondition():
+    steps = ['Given I open "/login"', 'When I click "Sign in"',
+             'Given a collection already exists', 'Then I see "User Story"']
+    model = FakeModel(feature(scenario("Create test case", steps=steps)))
+    with pytest.raises(InvalidModelOutput):
+        generate(model)
+    assert len(model.feedback) == MAX_ATTEMPTS
+
+
+@pytest.mark.parametrize("keyword", ["Given", "When", "And"])
+@pytest.mark.parametrize("path", [
+    "/collections/<collection_id>/test-cases/new",
+    "/collections/<collection_name>/tests",
+])
+def test_unrequested_collection_paths_are_rejected_even_after_retry(keyword, path):
+    request = make_request(
+        gui_elements=["Sign in", "Options for <collection_name>", "New Test Case"],
+        free_scenario='Open "/login". Click "Sign in". Click "Options for <collection_name>". '
+                      'Click "New Test Case". Verify "User Story".',
+    )
+    steps = ['Given I open "/login"', 'When I click "Sign in"',
+             f'{keyword} I open "{path}"', 'Then I see "User Story"']
+    model = FakeModel(feature(scenario("Successful creation of test case", steps=steps)))
+    with pytest.raises(InvalidModelOutput) as exc:
+        generate(model, request)
+    assert exc.value.reason == "unrequested_navigation"
+    assert path not in model.feedback[1]
+
+
+def test_unambiguous_and_transitions_and_enter_do_not_need_another_call():
+    steps = [
+        'Given I open "/login"', 'When I click "Sign in"',
+        'Then the URL contains "/console"', 'And I click "Options for <collection_name>"',
+        'And I click "New Test Case"', 'And I fill "Test Case Name" with "<test_case_name>"',
+        'And I press Enter on "Test Case Name"', 'And I see "<test_case_name>"', 'And I see "User Story"',
+    ]
+    model = FakeModel(feature(scenario("Create test case", steps=steps)))
+    result = generate(model)
+    assert model.feedback == [None]
+    assert [line.strip() for line in result.gherkin.splitlines()[3:]] == [
+        *steps[:3], 'When I click "Options for <collection_name>"', *steps[4:6],
+        'And I press Enter in "Test Case Name"', 'Then I see "<test_case_name>"', steps[-1],
+    ]
 
 
 def test_intermediate_check_survives_rendering():
@@ -144,6 +212,25 @@ def test_intermediate_check_survives_rendering():
              'When I click "Save"', 'Then I see "Saved"']
     response = generate(FakeModel(feature(scenario("Save", steps=steps))))
     assert [line.strip() for line in response.gherkin.splitlines()[3:]] == steps
+
+
+@pytest.mark.parametrize("tail", [
+    ['Then I see "<name>"', 'When I press Enter in "Name"', 'Then I see "Editor"'],
+    ['And I press Enter in "Name"', 'Then I see "<name>"', 'And I see "<name>"'],
+    ['Then I see "<name>"', 'And I see "Editor"'],
+])
+def test_final_visibility_requires_both_checks_after_requested_enter(tail):
+    request = make_request(
+        gui_elements=["Name", "Editor"],
+        free_scenario='Open "/items". Fill "Name" with "<name>". Press Enter in "Name". '
+                      'Verify that "<name>" and "Editor" are visible.',
+    )
+    steps = ['Given I open "/items"', 'When I fill "Name" with "<name>"', *tail]
+    model = FakeModel(feature(scenario("Create", steps=steps)))
+    with pytest.raises(InvalidModelOutput) as exc:
+        generate(model, request)
+    assert exc.value.reason == "unexpected_assertions"
+    assert len(model.feedback) == MAX_ATTEMPTS
 
 
 @pytest.mark.parametrize("text,message", [
@@ -173,6 +260,31 @@ def test_oversized_feature_is_retried_instead_of_truncated():
     response = generate(model)
     assert "65536" in model.feedback[1]
     assert response.feature.model_dump() == generated_feature_payload()
+
+
+def test_rejection_logs_only_attempt_and_safe_reason(caplog):
+    steps = (
+        'Given I open "/login"',
+        'When I click "Sign in"',
+        'Then the URL contains "/console"',
+    )
+    model = FakeModel(
+        feature(scenario("private-title", steps=steps + ('Then I click "private-label"',))),
+        feature(scenario("private-title", steps=steps + ('When I type in "private-field"',))),
+    )
+    with pytest.raises(InvalidModelOutput):
+        generate(model)
+    assert "attempt=1/2 reason=wrong_step_phase" in caplog.text
+    assert "attempt=2/2 reason=unsupported_step" in caplog.text
+    assert "private-" not in caplog.text
+    assert "private-label" in model.feedback[1]
+
+
+def test_unknown_model_error_is_never_logged_verbatim(caplog):
+    with pytest.raises(InvalidModelOutput):
+        generate(FakeModel(error=InvalidModelOutput("private-provider-output")))
+    assert "reason=invalid_output" in caplog.text
+    assert "private-provider-output" not in caplog.text
 
 
 def test_feedback_retry_recovers_with_corrected_output():

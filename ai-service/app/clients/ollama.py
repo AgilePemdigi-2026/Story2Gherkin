@@ -4,6 +4,7 @@ from app.clients.base import InvalidModelOutput, ModelUnavailable
 from app.core.config import Settings
 from app.schemas.generate import GenerateRequest
 from app.services.prompts import build_messages
+from app.services.structured_retry import retry_gherkin, retry_messages, retry_schema
 
 
 class OllamaClient:
@@ -25,7 +26,7 @@ class OllamaClient:
     ) -> str:
         payload = {
             "model": self.settings.ollama_model,
-            "messages": build_messages(request, feedback),
+            "messages": retry_messages(request, feedback) if feedback else build_messages(request),
             "stream": False,
             "think": self.settings.ollama_think,
             "options": {
@@ -34,6 +35,8 @@ class OllamaClient:
                 "num_ctx": self.settings.ollama_num_ctx,
             },
         }
+        if feedback:
+            payload["format"] = retry_schema(request)
         try:
             response = await self.client.post(
                 self.settings.ollama_url + "/api/chat", json=payload
@@ -50,13 +53,14 @@ class OllamaClient:
             content = payload["message"]["content"]
             if payload.get("done_reason") == "length":
                 raise InvalidModelOutput(
-                    "Response truncated by token limit; return a shorter complete feature"
+                    "Response truncated by token limit; return a shorter complete feature",
+                    reason="token_limit",
                 )
             if not isinstance(content, str) or not content.strip():
-                raise InvalidModelOutput("Empty model response")
+                raise InvalidModelOutput("Empty model response", reason="empty_response")
             if payload.get("done") is not True:
-                raise InvalidModelOutput("Ollama response was incomplete")
+                raise InvalidModelOutput("Ollama response was incomplete", reason="incomplete_response")
             self.last_model = str(payload.get("model") or self.settings.ollama_model)
-            return content
+            return retry_gherkin(content) if feedback else content
         except (ValueError, KeyError, TypeError) as exc:
-            raise InvalidModelOutput("Unreadable model response") from exc
+            raise InvalidModelOutput("Unreadable model response", reason="unreadable_response") from exc
