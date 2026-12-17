@@ -7,8 +7,55 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
+
+func TestExecuteStepsReadsTextAcrossLoginRedirect(t *testing.T) {
+	for _, target := range []string{"New Collection", "No test cases yet"} {
+		t.Run(target, func(t *testing.T) {
+			var submissions atomic.Int32
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /login", func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				io.WriteString(w, `<form method="post">
+					<label for="email">Email address</label><input id="email" name="email">
+					<label for="password">Password</label><input id="password" name="password" type="password">
+					<button>Sign in</button></form>`)
+			})
+			mux.HandleFunc("POST /login", func(w http.ResponseWriter, r *http.Request) {
+				submissions.Add(1)
+				if r.FormValue("email") != "qa@example.com" || r.FormValue("password") != "test" {
+					http.Error(w, "Invalid login", http.StatusUnauthorized)
+					return
+				}
+				http.Redirect(w, r, "/console", http.StatusSeeOther)
+			})
+			mux.HandleFunc("GET /console", func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				io.WriteString(w, `<button>New Collection</button><p>No test cases yet.</p>`)
+			})
+			server := httptest.NewServer(mux)
+			defer server.Close()
+
+			steps, err := parseSteps([]string{
+				`I open "/login"`,
+				`I fill "Email address" with "<email>"`,
+				`I fill "Password" with "<password>"`,
+				`I click "Sign in"`,
+				`I see "` + target + `"`,
+				`the URL contains "/console"`,
+			}, map[string]string{"email": "qa@example.com", "password": "test"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			results, message := executeSteps(t.Context(), server.URL, steps, nil)
+			if len(results) != len(steps) || overallStatus(results) != "PASS" || submissions.Load() != 1 {
+				t.Fatalf("login submissions = %d, steps = %+v (%s)", submissions.Load(), results, message)
+			}
+		})
+	}
+}
 
 func TestExecuteStepsKeepsBrowserAcrossLoginSteps(t *testing.T) {
 	mux := http.NewServeMux()
