@@ -626,7 +626,9 @@ func fieldPredicate(value string) string {
 }
 
 func inputXPath(label string) string {
-	return "//input[" + fieldPredicate(cleanLabel(label)) + "]"
+	// A hidden create form can share its input label with the active rename editor.
+	return "//input[not(@type='hidden') and not(ancestor-or-self::*[@hidden])][" +
+		fieldPredicate(cleanLabel(label)) + "]"
 }
 
 func selectXPath(label string) string {

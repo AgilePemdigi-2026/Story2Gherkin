@@ -194,3 +194,30 @@ func TestExecuteStepsPressEnterInField(t *testing.T) {
 		t.Fatalf("Enter: %+v (%s)", results, msg)
 	}
 }
+
+func TestExecuteStepsRenamesCollectionWithHiddenCreateForm(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		io.WriteString(w, `<div hidden><form><input aria-label="Collection Name" name="name"></form></div>
+			<button onclick="editor.hidden = false; field.select()">Rename</button>
+			<form id="editor" hidden onsubmit="event.preventDefault(); document.body.innerText = 'Saved ' + field.value">
+				<input id="field" aria-label="Collection Name" name="name" value="Pengujian Toko Online">
+			</form>`)
+	}))
+	defer server.Close()
+
+	steps, err := parseSteps([]string{
+		`I open "/"`,
+		`I click "Rename"`,
+		`I fill "Collection Name" with "Pengujian Website"`,
+		`I press Enter in "Collection Name"`,
+		`I see "Saved Pengujian Website"`,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, msg := executeSteps(t.Context(), server.URL, steps, nil)
+	if overallStatus(results) != "PASS" {
+		t.Fatalf("rename: %+v (%s)", results, msg)
+	}
+}
