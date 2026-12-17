@@ -1,10 +1,72 @@
 package service
 
 import (
+	"context"
+	"errors"
 	"testing"
+	"time"
 
+	"github.com/chromedp/cdproto"
 	"github.com/story2gherkin/database/entities"
 )
+
+func TestWaitForAssertionDuringNavigation(t *testing.T) {
+	for _, tc := range []struct {
+		step    behatStep
+		problem string
+		value   string
+	}{
+		{behatStep{Action: "assert_text", Target: "New Collection"}, "No node with given id found", "New Collection"},
+		{behatStep{Action: "assert_text", Target: "No test cases yet"}, "Execution context was destroyed.", "No test cases yet."},
+		{behatStep{Action: "assert_url", Target: "/console"}, "Cannot find context with specified id", "https://example.com/console"},
+	} {
+		t.Run(tc.problem, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			reads := 0
+			var message string
+			err := waitForAssertion(ctx, tc.step, &message, func() (string, error) {
+				reads++
+				if reads == 1 {
+					return "", &cdproto.Error{Code: -32000, Message: tc.problem}
+				}
+				return tc.value, nil
+			})
+			if err != nil || reads != 2 {
+				t.Fatalf("got %d reads, err %v, want success after two reads", reads, err)
+			}
+		})
+	}
+}
+
+func TestWaitForAssertionStopsOnUnrelatedError(t *testing.T) {
+	want := &cdproto.Error{Code: -32000, Message: "Target closed"}
+	var message string
+	reads := 0
+	err := waitForAssertion(t.Context(), behatStep{Action: "assert_text", Target: "New Collection"}, &message, func() (string, error) {
+		reads++
+		if reads > 1 {
+			t.Fatal("retried an unrelated protocol error")
+		}
+		return "", want
+	})
+	if !errors.Is(err, want) {
+		t.Fatalf("got %v, want %v", err, want)
+	}
+}
+
+func TestWaitForAssertionReportsPersistentReadError(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+	want := &cdproto.Error{Code: -32000, Message: "No node with given id found"}
+	var message string
+	err := waitForAssertion(ctx, behatStep{Action: "assert_text", Target: "New Collection"}, &message, func() (string, error) {
+		return "", want
+	})
+	if !errors.Is(ctx.Err(), context.DeadlineExceeded) || !errors.Is(err, want) {
+		t.Fatalf("got %v (context: %v), want protocol error at deadline", err, ctx.Err())
+	}
+}
 
 func TestNormalizeBaseURL(t *testing.T) {
 	valid := map[string]string{

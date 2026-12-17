@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/chromedp/cdproto"
 	"github.com/chromedp/chromedp"
 	"github.com/chromedp/chromedp/kb"
 	"github.com/google/uuid"
@@ -541,41 +542,67 @@ func runStep(ctx context.Context, base string, step behatStep, message *string) 
 		return nil
 
 	case "assert_text", "assert_url":
-		read := chromedp.Text("body")
+		// Resolve the body and read its rendered text in one evaluation.
+		// A redirect can invalidate a node ID between separate DOM calls.
+		read := chromedp.Evaluate[string](`document.body?.getClientRects().length ? document.body.innerText : ""`)
 		if step.Action == "assert_url" {
 			read = chromedp.Location()
 		}
-		var last string
-		ticker := time.NewTicker(100 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			value, err := chromedp.Run(ctx, read)
-			if err == nil {
-				last = value
-				if strings.Contains(value, step.Target) {
-					if step.Action == "assert_url" {
-						*message = "URL " + diagnosticURL(value)
-					}
-					return nil
-				}
-			} else if !errors.Is(err, context.DeadlineExceeded) {
-				return err
-			}
-			select {
-			case <-ctx.Done():
-				if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
-					return ctx.Err()
-				}
-				if step.Action == "assert_url" {
-					return assertionError{fmt.Sprintf("URL %q did not match before timeout", diagnosticURL(last))}
-				}
-				return assertionError{fmt.Sprintf("text %q not found on the page before timeout", step.Target)}
-			case <-ticker.C:
-			}
-		}
+		return waitForAssertion(ctx, step, message, func() (string, error) {
+			return chromedp.Run(ctx, read)
+		})
 	}
 
 	return assertionError{"unsupported action: " + step.Action}
+}
+
+func isNavigationReadError(err error) bool {
+	var protocolErr *cdproto.Error
+	if !errors.As(err, &protocolErr) || protocolErr.Code != -32000 {
+		return false
+	}
+	switch protocolErr.Message {
+	case "No node with given id found", "Execution context was destroyed.", "Cannot find context with specified id":
+		return true
+	}
+	return false
+}
+
+func waitForAssertion(ctx context.Context, step behatStep, message *string, read func() (string, error)) error {
+	var last string
+	var lastReadErr error
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		value, err := read()
+		if err == nil {
+			last, lastReadErr = value, nil
+			if strings.Contains(value, step.Target) {
+				if step.Action == "assert_url" {
+					*message = "URL " + diagnosticURL(value)
+				}
+				return nil
+			}
+		} else if isNavigationReadError(err) {
+			lastReadErr = err
+		} else if !errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return ctx.Err()
+			}
+			if lastReadErr != nil {
+				return lastReadErr
+			}
+			if step.Action == "assert_url" {
+				return assertionError{fmt.Sprintf("URL %q did not match before timeout", diagnosticURL(last))}
+			}
+			return assertionError{fmt.Sprintf("text %q not found on the page before timeout", step.Target)}
+		case <-ticker.C:
+		}
+	}
 }
 
 const asciiUpper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
