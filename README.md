@@ -67,6 +67,13 @@ yang dapat diakses.
 | End-to-end test | panel di `/review` | Menjalankan langkah skenario di browser headless (Chromium via chromedp) terhadap URL aplikasi yang diuji, lalu menyimpan riwayat 10 run terakhir. |
 | History | `/history`, `/history/:id` | Riwayat permintaan generate dan hasilnya. |
 
+### Akun dan autentikasi
+
+- Registrasi dengan pilihan role, login, logout, dan reset password lewat email.
+- Password 8 karakter sampai 72 byte, memuat huruf besar dan kecil, tanpa spasi.
+- Access token berlaku 15 menit dan refresh token 7 hari. Tautan reset password berlaku 15 menit
+  dan hanya dapat dipakai sekali.
+
 ### Quality Assurance (`qa`)
 
 | Fitur | Halaman | Keterangan |
@@ -112,9 +119,10 @@ flowchart LR
 ### Alur generate
 
 1. Backend memvalidasi input, mencatat `generation_request` berstatus `PENDING`, lalu memanggil AI service.
-2. AI service meminta model menulis satu blok `Feature` (prompt `scenario-v3-text`). Teks diparse
+2. AI service meminta model menulis satu blok `Feature`. Teks diparse
    dengan parser Gherkin resmi. Bila ditolak, model diberi umpan balik dan dicoba sekali lagi.
-3. Backend mengulang pemanggilan hingga 3 kali hanya bila AI service timeout atau tidak tersedia.
+3. Backend mencoba pemanggilan hingga 3 kali hanya bila AI service tidak tersedia. Timeout tidak
+   diulang agar total waktu tidak melewati batas proxy.
 4. Backend memeriksa struktur hasil, menghitung cakupan GUI, menyimpan `gherkin_scenario`, lalu
    mengubah status permintaan menjadi `SUCCESS` atau `FAILED`.
 
@@ -168,6 +176,7 @@ Story2Gherkin/
 │   ├── pkg/                     # Helper, konstanta, respons API
 │   ├── providers/core.go        # Wiring dependency
 │   ├── docker/Dockerfile
+│   ├── .env.example
 │   └── test/                    # Unit, integrasi PostgreSQL, dan BDD (Godog)
 └── ai-service/
     ├── app/
@@ -176,9 +185,11 @@ Story2Gherkin/
     │   ├── clients/             # Ollama dan OpenRouter
     │   ├── core/config.py       # Pembacaan environment
     │   ├── schemas/
-    │   └── services/            # generator, prompts, rule_based, validation
+    │   └── services/            # generator, prompts, rule_based, validation,
+    │                            # vocabulary
     ├── tests/                   # unit, api, bdd (pytest-bdd), features (behave)
     ├── Docker/Dockerfile
+    ├── .env.example
     ├── requirements.txt
     └── requirements-dev.txt
 ```
@@ -188,7 +199,7 @@ Story2Gherkin/
 | Perangkat lunak | Keterangan |
 | --- | --- |
 | Git | Mengambil kode dan mengelola branch |
-| Go | Sesuai `backend/go.mod`, saat ini `1.26.5` |
+| Go | Sesuai `backend/go.mod`, saat ini `1.26.5`. Go `1.21+` dengan `GOTOOLCHAIN=auto` (default) mengunduh versi ini otomatis |
 | Python | `3.11+`; image Docker dan CI memakai `3.12` |
 | Node.js dan npm | Node.js `22.12+` atau `24` (CI dan image Docker memakai `24`) |
 | PostgreSQL | Database lokal yang sudah berjalan, atau lewat Docker Compose |
@@ -200,7 +211,14 @@ Unit test yang memakai mock tidak memerlukan GPU, model, maupun koneksi ke provi
 
 ## Instalasi dan Konfigurasi
 
-Contoh berikut menggunakan **Windows PowerShell**.
+Ada dua cara memasang aplikasi:
+
+- **Langsung di host (pengembangan):** ikuti langkah 1–7, lalu [Opsi A](#opsi-a--langsung-di-host-pengembangan).
+- **Docker Compose:** ikuti langkah 1, 3, dan 7, lalu [Opsi B](#opsi-b--docker-compose). Go, Python,
+  Node.js, dan PostgreSQL tidak perlu dipasang di host.
+
+Contoh berikut menggunakan **Windows PowerShell**. Di Linux/macOS, ganti `Copy-Item` dengan `cp` dan
+`.\.venv\Scripts\python.exe` dengan `.venv/bin/python`; secret dapat dibuat dengan `openssl rand -base64 32`.
 
 ### 1. Ambil repository
 
@@ -215,6 +233,12 @@ Buat database bila belum ada:
 
 ```sql
 CREATE DATABASE story2gherkin;
+```
+
+Perintah itu dapat dijalankan dari pgAdmin atau `psql`:
+
+```powershell
+psql -U postgres -h 127.0.0.1 -c "CREATE DATABASE story2gherkin;"
 ```
 
 Backend menjalankan `CREATE EXTENSION IF NOT EXISTS "uuid-ossp"` dan migrasi tabel secara
@@ -258,7 +282,9 @@ DB_PORT=5432
 JWT_SECRET=GANTI_DENGAN_SECRET_JWT_ACAK
 AI_SERVICE_URL=http://127.0.0.1:8001
 AI_SERVICE_KEY=GANTI_DENGAN_SECRET_INTERNAL_ACAK
+AI_SERVICE_TIMEOUT_SECONDS=270
 
+FRONTEND_URL=http://localhost:5173
 SMTP_HOST=smtp.gmail.com
 SMTP_PORT=587
 SMTP_SENDER_NAME="Story2Gherkin"
@@ -269,7 +295,14 @@ SMTP_AUTH_PASSWORD=GANTI_DENGAN_APP_PASSWORD
 - `DB_HOST=postgres` pada `.env.example` hanya berlaku di jaringan Docker Compose. Untuk
   PostgreSQL lokal, gunakan `127.0.0.1`.
 - Backend membaca `.env` dari direktori kerja dan berhenti bila file tidak ditemukan.
-- SMTP hanya diperlukan untuk email reset password. Untuk Gmail, gunakan App Password.
+- `JWT_SECRET` wajib diisi. Bila kosong, backend tetap berjalan dengan secret bawaan yang tidak aman.
+- `AI_SERVICE_TIMEOUT_SECONDS` berupa bilangan bulat 1–290 dan harus lebih besar dari
+  `LLM_TIMEOUT_SECONDS` di AI service.
+- `FRONTEND_URL` dan SMTP hanya diperlukan untuk email reset password. `FRONTEND_URL` belum ada di
+  `.env.example`, jadi tambahkan sendiri; di luar localhost nilainya harus memakai HTTPS. Untuk
+  Gmail, gunakan App Password.
+- `E2E_ALLOW_PRIVATE_TARGETS=true` (opsional) mengizinkan end-to-end test ke `localhost`. Gunakan
+  hanya untuk pengembangan lokal.
 
 ### 5. Environment AI service
 
@@ -285,6 +318,7 @@ Variabel utama `ai-service/.env`:
 | `OLLAMA_URL` | Alamat Ollama yang dapat dijangkau AI service, mis. `http://127.0.0.1:11434` |
 | `OLLAMA_MODEL` | Wajib saat memakai Ollama; harus sama dengan nama di `ollama list` |
 | `OLLAMA_NUM_CTX` / `OLLAMA_NUM_PREDICT` | Context window dan batas token keluaran. `.env.example` memakai `8192` / `4096` |
+| `OLLAMA_THINK` | `false` (default) mematikan mode thinking agar model seperti Qwen3 lebih cepat |
 | `OPENROUTER_API_KEY`, `OPENROUTER_MODEL` | Wajib hanya bila `LLM_PROVIDER=openrouter` |
 | `OPENROUTER_FALLBACKS`, `OPENROUTER_PROVIDER_ORDER`, `OPENROUTER_REASONING_EFFORT`, `OPENROUTER_MAX_TOKENS` | Opsi OpenRouter tambahan |
 | `LLM_TIMEOUT_SECONDS` | Total waktu satu generate termasuk retry internal, 1–300 detik (default 240). Harus lebih kecil dari `AI_SERVICE_TIMEOUT_SECONDS` backend (default 270), yang harus lebih kecil dari `proxy_read_timeout` nginx (300s) |
@@ -363,6 +397,14 @@ npm run dev
 Frontend memanggil `VITE_API_URL`, dengan default `http://localhost:8888/api/v1`. Respons
 `{"status":"ok"}` dari health AI service hanya menunjukkan proses hidup, bukan kesiapan model.
 
+#### Memastikan instalasi berhasil
+
+1. Buka `http://127.0.0.1:8001/health` dan pastikan hasilnya `{"status":"ok"}`.
+2. Buka `http://localhost:5173`, lalu daftar dan login sebagai **System Analyst**.
+3. Jalankan satu generate di `/generate`, lalu buka hasilnya di `/review`.
+4. Daftar akun kedua sebagai **Quality Assurance**, upload [`golden-dataset.json`](golden-dataset.json)
+   di `/evaluation/golden-dataset`, lalu jalankan evaluasi di `/evaluation`.
+
 Pada mode dev, halaman report dapat menampilkan data contoh lewat `/evaluation/reports/demo`.
 
 ### Opsi B — Docker Compose
@@ -386,8 +428,38 @@ OLLAMA_MODEL=<nama-model>
 docker compose up -d --build
 ```
 
-File Compose tidak mempublikasikan port ke host. Tambahkan `ports` pada service `frontend` (mis.
-`"8080:80"`) bila ingin membukanya langsung dari browser lokal. Image backend sudah memuat
+File Compose tidak mempublikasikan port ke host dan tidak meneruskan variabel reset password ke
+backend. Untuk pemakaian lokal, buat `docker-compose.override.yml` di root repository (dibaca
+otomatis oleh Compose) **sebelum** menjalankan perintah di atas:
+
+```yaml
+services:
+  frontend:
+    ports:
+      - "8080:80"
+  backend:
+    environment:
+      # Hanya untuk fitur reset password
+      FRONTEND_URL: http://localhost:8080
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_AUTH_EMAIL: ${SMTP_AUTH_EMAIL:-}
+      SMTP_AUTH_PASSWORD: ${SMTP_AUTH_PASSWORD:-}
+```
+
+Isi nilai `SMTP_*` di `.env` root, lalu buka `http://localhost:8080`. Perintah pemeriksaan:
+
+```powershell
+docker compose ps
+docker compose logs -f backend ai-service
+```
+
+- `host.docker.internal` tersedia di Docker Desktop. Di Linux, pakai alamat IP host, dan pastikan
+  Ollama menerima koneksi dari luar loopback (mis. `OLLAMA_HOST=0.0.0.0`) di jaringan tepercaya.
+- Compose memakai `OLLAMA_NUM_PREDICT=2048` bila variabel itu tidak diisi; `.env.example` AI service memakai `4096`.
+- `docker compose down` menghentikan aplikasi tanpa menghapus data. Opsi `-v` juga menghapus database.
+
+Image backend sudah memuat
 Chromium untuk fitur end-to-end test.
 
 ## API
@@ -638,6 +710,7 @@ issue terkait pada Pull Request. `.env`, virtual environment, token, dan log tid
 | `cannot find main module` | Jalankan perintah Go dari folder yang berisi `go.mod`. |
 | `ollama is not recognized` | Install Ollama dan buka ulang terminal/VS Code. |
 | `attempted relative import` | Jalankan `python -m uvicorn app.main:app` dari folder `ai-service`. |
+| Email reset password tidak terkirim | Isi `FRONTEND_URL` dan seluruh `SMTP_*`; untuk Gmail gunakan App Password. |
 | HTTP 401 dari backend | Periksa access token dan header Bearer. |
 | HTTP 403 dari backend | Role akun tidak sesuai fitur (System Analyst vs QA). |
 | HTTP 401 dari AI service | `AI_SERVICE_KEY` backend dan AI service berbeda. |
